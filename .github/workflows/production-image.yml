@@ -1,6 +1,7 @@
 name: Production image
 
 on:
+  pull_request:
   push:
     branches: ["**"]
   workflow_dispatch:
@@ -14,6 +15,13 @@ permissions:
 
 jobs:
   image:
+    if: github.repository == 'SatoshiAndKin/web3-proxy' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main'))
+    permissions:
+      contents: read
+    uses: ./.github/workflows/validate-image-linux.yml
+
+  publish:
+    if: github.repository == 'SatoshiAndKin/web3-proxy' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
     permissions:
       actions: read
       contents: read
@@ -22,7 +30,7 @@ jobs:
     uses: SatoshiAndKin/web3-proxy/.github/workflows/production-image-reviewed-linux.yml@3d4d1ecce833a5c5b879d2ae04b7f3b204b82db2
 
   deploy:
-    needs: image
+    needs: publish
     if: github.repository == 'SatoshiAndKin/web3-proxy' && github.ref == 'refs/heads/main'
     uses: SatoshiAndKin/web3-proxy/.github/workflows/production-deploy-reviewed-linux.yml@bee8e9c338e02794aedc09cb5adf187a207f802a
     secrets:

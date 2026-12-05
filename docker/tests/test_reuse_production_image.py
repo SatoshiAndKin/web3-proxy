@@ -52,7 +52,9 @@ class ReuseProductionImage(unittest.TestCase):
         return digest, lookup.call_count
 
     def test_reuses_matching_digest(self):
-        self.assertEqual(self.select(), (self.digest, 2))
+        for name in ("image", "image / image", "publish / image"):
+            with self.subTest(name=name), patch.dict(self.job, {"name": name}):
+                self.assertEqual(self.select(), (self.digest, 2))
 
     def test_same_revision_with_a_different_manifest_requires_a_build(self):
         self.assertEqual(self.select(registry="sha256:" + "3" * 64), (None, 2))
