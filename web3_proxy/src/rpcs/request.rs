@@ -1,4 +1,4 @@
-use super::one::Web3Rpc;
+use super::one::{RequestsByBlock, Web3Rpc};
 use crate::errors::{Web3ProxyError, Web3ProxyResult};
 use crate::jsonrpc::{
     self, JsonRpcErrorData, JsonRpcResultData, ParsedResponse, ResponsePayload, ValidatedRequest,
@@ -259,15 +259,7 @@ impl BackendRequest {
     async fn _request<R: JsonRpcResultData + serde::Serialize>(
         &self,
     ) -> Web3ProxyResult<jsonrpc::SingleResponse<R>> {
-        self.web3_request
-            .response
-            .lock()
-            .expect("response lock poisoned")
-            .backend_rpcs
-            .push(self.rpc.clone());
-        self.rpc
-            .total_requests
-            .fetch_add(1, atomic::Ordering::Relaxed);
+        self.record_attempts(std::iter::once(self.web3_request.as_ref()));
         let response = if self.rpc.ipc_path.is_some() {
             let provider = self
                 .rpc
@@ -324,17 +316,38 @@ impl BackendRequest {
         response
     }
 
-    fn record_batch(&self, requests: &[Arc<ValidatedRequest>]) {
-        for item in requests {
-            item.response
-                .lock()
-                .expect("response lock poisoned")
-                .backend_rpcs
-                .push(self.rpc.clone());
+    fn record_attempts<'a>(&self, requests: impl ExactSizeIterator<Item = &'a ValidatedRequest>) {
+        let total = requests.len();
+        let mut counts = RequestsByBlock::default();
+
+        for request in requests {
+            let mut response = request.response.lock().expect("response lock poisoned");
+            response.backend_rpcs.push(self.rpc.clone());
+
+            // A range ending at the head can still need historical data.
+            if response.archive_request {
+                counts.historical += 1;
+            } else {
+                let oldest = request
+                    .request_blocks
+                    .from_block()
+                    .or_else(|| request.request_blocks.to_block());
+                match oldest.zip(request.head_block.as_ref()) {
+                    Some((oldest, head)) if oldest.num() < head.number() => counts.historical += 1,
+                    Some((oldest, head)) if oldest.num() == head.number() => counts.latest += 1,
+                    _ => counts.unknown += 1,
+                }
+            }
         }
+
+        self.rpc.requests_by_block.add(counts);
         self.rpc
             .total_requests
-            .fetch_add(requests.len(), atomic::Ordering::Relaxed);
+            .fetch_add(total, atomic::Ordering::Relaxed);
+    }
+
+    fn record_batch(&self, requests: &[Arc<ValidatedRequest>]) {
+        self.record_attempts(requests.iter().map(Arc::as_ref));
         self.rpc
             .backend_batch_requests
             .fetch_add(1, atomic::Ordering::Relaxed);
@@ -940,12 +953,14 @@ impl OpenRequestHandle {
 
 #[cfg(test)]
 mod tests {
-    use super::{backend_transport_failure, history_error_for_request};
+    use super::{backend_transport_failure, history_error_for_request, BackendRequest};
     use crate::block_number::{BlockNumOrHash, RequestBlocks};
     use crate::errors::Web3ProxyError;
     use crate::jsonrpc::{JsonRpcErrorData, RequestOrMethod, SingleRequest, ValidatedRequest};
+    use crate::rpcs::blockchain::BlockHeader;
     use crate::rpcs::one::{RequestPermits, Web3Rpc};
     use alloy::primitives::U64;
+    use alloy::rpc::types::Header;
     use axum::extract::State;
     use axum::http::header::CONTENT_TYPE;
     use axum::{routing::post, Router};
@@ -990,6 +1005,59 @@ mod tests {
             inner: RequestOrMethod::Method(method.into(), 0),
             ..Default::default()
         })
+    }
+
+    #[tokio::test]
+    async fn backend_attempt_stats_distinguish_latest_and_historical_blocks() {
+        let mut header: Header = Default::default();
+        header.inner.number = 200;
+        let head = BlockHeader::new(Arc::new(header));
+        let latest = Arc::new(ValidatedRequest {
+            request_blocks: RequestBlocks::Point {
+                block_needed: (&head).into(),
+            },
+            head_block: Some(head.clone()),
+            ..Default::default()
+        });
+        let historical = Arc::new(ValidatedRequest {
+            request_blocks: RequestBlocks::Range {
+                from_block: BlockNumOrHash::Num(U64::from(50)),
+                to_block: (&head).into(),
+            },
+            head_block: Some(head),
+            ..Default::default()
+        });
+        let unknown = request("eth_getTransactionByHash");
+        let rpc = Arc::new(Web3Rpc {
+            head_block_sender: Some(watch::channel(None).0),
+            median_latency: Some(latency::RollingQuantileLatency::spawn_median(1).await),
+            peak_latency: Some(latency::PeakEwmaLatency::spawn(
+                Duration::from_secs(15),
+                1,
+                Duration::from_secs(1),
+            )),
+            ..Default::default()
+        });
+        let backend = BackendRequest {
+            web3_request: latest.clone(),
+            rpc: rpc.clone(),
+            error_handler: Default::default(),
+            allow_unhealthy: false,
+        };
+
+        // An attempt counts even when the backend fails to return a response.
+        assert!(backend._request::<Arc<OwnedLazyValue>>().await.is_err());
+        backend.record_batch(&[unknown.clone(), historical, latest]);
+        unknown.response.lock().unwrap().archive_request = true;
+        backend.record_attempts(std::iter::once(unknown.as_ref()));
+
+        let status = serde_json::to_value(&*rpc).unwrap();
+        assert_eq!(status["total_requests"], 5);
+        assert_eq!(status["backend_batch_requests"], 1);
+        assert_eq!(
+            status["requests_by_block"],
+            serde_json::json!({"latest": 2, "historical": 2, "unknown": 1})
+        );
     }
 
     #[test]

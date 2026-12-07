@@ -50,6 +50,27 @@ use url::Url;
 
 const HEALTH_REPORT_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+#[derive(Debug, Default, Serialize)]
+pub(super) struct RequestsByBlock<T> {
+    pub latest: T,
+    pub historical: T,
+    pub unknown: T,
+}
+
+impl RequestsByBlock<AtomicUsize> {
+    pub(super) fn add(&self, counts: RequestsByBlock<usize>) {
+        for (counter, count) in [
+            (&self.latest, counts.latest),
+            (&self.historical, counts.historical),
+            (&self.unknown, counts.unknown),
+        ] {
+            if count != 0 {
+                counter.fetch_add(count, atomic::Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 pub(super) struct RequestPermits {
     semaphore: Arc<Semaphore>,
     max_concurrent_requests: usize,
@@ -181,6 +202,7 @@ pub struct Web3Rpc {
     pub(super) tier: AtomicU32,
     /// Track total requests served.
     pub(super) total_requests: AtomicUsize,
+    pub(super) requests_by_block: RequestsByBlock<AtomicUsize>,
     /// Track JSON-RPC batch packets forwarded to this backend.
     pub(super) backend_batch_requests: AtomicUsize,
     /// If the head block is too old, it is ignored.
@@ -1785,7 +1807,7 @@ impl Serialize for Web3Rpc {
     where
         S: Serializer,
     {
-        let mut state = serializer.serialize_struct("Web3Rpc", 25)?;
+        let mut state = serializer.serialize_struct("Web3Rpc", 26)?;
 
         // the url is excluded because it likely includes private information. just show the name that we use in keys
         state.serialize_field("name", &self.name)?;
@@ -1899,6 +1921,7 @@ impl Serialize for Web3Rpc {
             &self.total_requests.load(atomic::Ordering::Relaxed),
         )?;
 
+        state.serialize_field("requests_by_block", &self.requests_by_block)?;
         state.serialize_field(
             "backend_batch_requests",
             &self.backend_batch_requests.load(atomic::Ordering::Relaxed),
