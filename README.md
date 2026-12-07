@@ -81,6 +81,13 @@ comparison before enabling injection.
 
 ## Performance diagnostics
 
+Each backend in `/status` reports `requests_by_block`. These cumulative
+counters count backend attempts, including retries and individual batch items.
+`latest` counts requests pinned to their validation head. `historical` counts
+requests whose earliest resolved block precedes that head and archive retries.
+`unknown` counts attempts where the block could not be classified. The
+`popularity_contest` command displays all three counts.
+
 Each backend in `/status` includes `latency_queues`: peak EWMA first, then the
 rolling median. Each snapshot reports its queue ID, capacity in use, total capacity,
 and full/closed drop counts. Capacity in use includes reserved channel slots.
