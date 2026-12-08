@@ -1,18 +1,19 @@
 # Production application image
 
 Use `docker/production.Dockerfile` for the RPC proxy and standalone block relay.
-It starts no Ethereum clients. Its checks compile all targets but run only the
-mock-only library tests. Do not use the root development Dockerfile for this
-deployment; that build runs node-launching integration tests.
+It starts no Ethereum clients. Branch and PR builds use the default checked
+stage. It compiles all targets and runs the mock-only tests. The protected
+production build compiles the release binary from the build stage. Use the
+production Dockerfile for deployment.
 
 The workflow publishes Linux AMD64 images tagged with the source commit and
 records their immutable digest. Use the digest in private Compose files. Do not
 use a moving tag for production or rollback. The image uses portable x86-64
 instructions, a non-root user, and an exec-form entrypoint.
 
-A manual run on main reuses a previously validated production image when the
+A manual run on main reuses a previously published production image when the
 successful push build for that commit recorded the same manifest digest that
-the registry serves now. The workflow builds and validates a new image when the
+the registry serves now. The workflow builds a new image when the
 record is missing or the digest changed. Use the normal manual run to request a
 new deployment of the selected image.
 
