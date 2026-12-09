@@ -1,4 +1,5 @@
 # syntax=docker/dockerfile:1
+ARG BINARY_BASE=checked
 # This image contains application code only. Production endpoints and secrets
 # belong in the operator's private deployment repository.
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS apt-sources
@@ -54,7 +55,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     cargo test --locked --all-features -p web3_proxy -p deduped_broadcast -p latency \
       -p web3_proxy_cli --lib --bin web3_proxy_cli --test compare_rpcs
 
-FROM checked AS binary
+FROM ${BINARY_BASE} AS binary
 ARG CARGO_CACHE_SEED=
 ARG VCS_REF
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \

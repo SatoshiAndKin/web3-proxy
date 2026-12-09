@@ -27,7 +27,7 @@ jobs:
       contents: read
       packages: write
       pull-requests: read
-    uses: SatoshiAndKin/web3-proxy/.github/workflows/production-image-reviewed-linux.yml@3d4d1ecce833a5c5b879d2ae04b7f3b204b82db2
+    uses: SatoshiAndKin/web3-proxy/.github/workflows/production-image-reviewed-linux.yml@ec4d54fc6b033591fed0b5e0b776b3bef1ef8117
 
   deploy:
     needs: publish
