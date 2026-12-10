@@ -74,12 +74,21 @@ async fn best_and_fastest_prefer_eligible_primary_over_backup() {
 async fn best_and_fastest_retry_unavailable_historical_state_on_another_backend() {
     super::test_support::with_cleanup(async {
         for mode in [ProxyMode::Best, ProxyMode::Fastest(1)] {
-            for method in ["eth_call", "eth_estimateGas"] {
+            let call_params = json!([
+                {"to":"0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2","data":"0x18160ddd"},
+                "0x1", {}, {}
+            ]);
+            let unavailable_state = "historical state d6997db457c1dea1a45c5913d6edb6d92dd81851615ae86c410484b28cd0ef51 is not available";
+            for (method, params, message) in [
+                ("eth_call", call_params.clone(), unavailable_state),
+                ("eth_estimateGas", call_params, unavailable_state),
+                (
+                    "eth_getProof",
+                    json!(["0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", [], "0x1"]),
+                    "State proofs at historical block 1 are not supported",
+                ),
+            ] {
                 let mut fleet = Fleet::new(2, 2).await;
-                let params = json!([
-                    {"to":"0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2","data":"0x18160ddd"},
-                    "0x1", {}, {}
-                ]);
                 let payload = json!({"jsonrpc":"2.0","id":"archive-id","method":method,"params":params});
                 let call: SingleRequest = sonic_rs::from_str(&payload.to_string()).unwrap();
                 let request = ValidatedRequest::new_with_app(
@@ -95,11 +104,7 @@ async fn best_and_fastest_retry_unavailable_historical_state_on_another_backend(
                 let task = fleet.start(request);
                 let pruned = fleet.nodes[0].next().await;
                 assert_eq!(pruned.body["params"], params);
-                fail(
-                    pruned,
-                    -32000,
-                    "historical state d6997db457c1dea1a45c5913d6edb6d92dd81851615ae86c410484b28cd0ef51 is not available",
-                );
+                fail(pruned, -32000, message);
                 let archive = fleet.nodes[1].next().await;
                 assert_eq!(archive.body["params"], params);
                 succeed(archive, json!("0x42"));
@@ -107,6 +112,42 @@ async fn best_and_fastest_retry_unavailable_historical_state_on_another_backend(
                 assert_eq!(fleet.counts(), [1, 1]);
                 drained(&fleet).await;
             }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn proof_routing_uses_proof_depth_instead_of_state_depth() {
+    super::test_support::with_cleanup(async {
+        use super::one::ProofHistory;
+        for mode in [ProxyMode::Best, ProxyMode::Fastest(1), ProxyMode::Versus] {
+            let mut fleet = Fleet::new(2, 2).await;
+            *fleet.nodes[0].rpc.proof_history.write().unwrap() = ProofHistory::Depth(16);
+            *fleet.nodes[1].rpc.proof_history.write().unwrap() = ProofHistory::Depth(u64::MAX);
+            let call = SingleRequest::new(
+                1u64.into(),
+                "eth_getProof".into(),
+                sonic_rs::json!(["0x0000000000000000000000000000000000000000", [], "0x1"]),
+            )
+            .unwrap();
+            let request = ValidatedRequest::new_with_app(
+                &fleet.app,
+                mode,
+                None,
+                call.into(),
+                fleet.app.balanced_rpcs.head_block(),
+                None,
+            )
+            .await
+            .unwrap();
+            let task = fleet.start(request);
+            let proof = fleet.nodes[1].next().await;
+            assert_eq!(proof.body["params"][2], "0x1");
+            succeed(proof, json!({"accountProof":[]}));
+            assert_eq!(result(task).await["result"], json!({"accountProof":[]}));
+            drained(&fleet).await;
+            assert_eq!(fleet.counts(), [0, 1]);
         }
     })
     .await;

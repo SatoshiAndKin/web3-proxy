@@ -275,6 +275,7 @@ fn get_block_param_id(method: &str) -> Option<usize> {
         "eth_getBlockReceipts" => Some(0),
         "eth_getBlockTransactionCountByNumber" => Some(0),
         "eth_getCode" => Some(1),
+        "eth_getProof" => Some(2),
         "eth_getStorageAt" => Some(2),
         "eth_getTransactionByBlockNumberAndIndex" => Some(0),
         "eth_getTransactionCount" => Some(1),

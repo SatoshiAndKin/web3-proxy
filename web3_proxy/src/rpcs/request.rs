@@ -98,9 +98,17 @@ fn history_error_for_request(
             min: request.min_block_needed(),
             max: request.max_block_needed(),
         })
-    } else if error.code == -32000
+    } else if (error.code == -32000
         && error.message.starts_with("historical state ")
-        && error.message.ends_with(" is not available")
+        && error.message.ends_with(" is not available"))
+        || (request.inner.method() == "eth_getProof"
+            && ((error.code == -32000
+                && error
+                    .message
+                    .starts_with("State proofs at historical block ")
+                && error.message.ends_with(" are not supported"))
+                || (error.code == 4444
+                    && error.message == "distance to target block exceeds maximum proof window")))
     {
         Some(Web3ProxyError::ArchiveRequired {
             min: request.min_block_needed(),

@@ -19,7 +19,7 @@ use crate::jsonrpc::{self, JsonRpcParams, JsonRpcResultData};
 use crate::rpcs::request::RequestErrorHandler;
 use alloy::primitives::{Address, Bytes, TxHash, B256, U256, U64};
 use alloy::providers::Provider;
-use alloy::rpc::types::Block;
+use alloy::rpc::types::{Block, EIP1186AccountProofResponse};
 use anyhow::{anyhow, Context};
 use arc_swap::ArcSwapOption;
 use deduped_broadcast::DedupedBroadcaster;
@@ -49,6 +49,14 @@ use tracing::{debug, error, info, trace, warn, Level};
 use url::Url;
 
 const HEALTH_REPORT_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub(super) enum ProofHistory {
+    #[default]
+    Unchecked,
+    Unsupported,
+    Depth(u64),
+}
 
 #[derive(Debug, Default, Serialize)]
 pub(super) struct RequestsByBlock<T> {
@@ -184,6 +192,7 @@ pub struct Web3Rpc {
     pub(super) log_data_limit: AtomicU64,
     /// Whether this backend accepts `eth_simulateV1` requests.
     pub(super) supports_simulate: AtomicBool,
+    pub(super) proof_history: RwLock<ProofHistory>,
     /// Per-method startup probes; an absent entry has not been checked yet.
     pub(super) trace_method_support: RwLock<HashMap<&'static str, bool>>,
     /// head_block is only inside an Option so that the "Default" derive works. it will always be set.
@@ -745,6 +754,49 @@ impl Web3Rpc {
         Ok(())
     }
 
+    async fn probe_proof_history(self: &Arc<Self>) -> Web3ProxyResult<ProofHistory> {
+        let head: U64 = self
+            .internal_request(
+                "eth_blockNumber".into(),
+                &[(); 0],
+                Some(Level::TRACE.into()),
+                Some(Duration::from_secs(5)),
+            )
+            .await?;
+        let mut confirmed_depth = 0;
+        let head = head.to::<u64>();
+        for depth in [0, 1, 16, 32, 64, 128, 256, 512, 1024, 90_000, u64::MAX] {
+            let block = if depth == 0 {
+                json!("latest")
+            } else {
+                json!(U64::from(head.saturating_sub(depth)))
+            };
+            let proof: Web3ProxyResult<EIP1186AccountProofResponse> = self
+                .internal_request(
+                    "eth_getProof".into(),
+                    &json!([Address::ZERO, [], block]),
+                    Some(Level::TRACE.into()),
+                    Some(Duration::from_secs(5)),
+                )
+                .await;
+            match proof {
+                Ok(_) if depth > 0 && depth >= head => return Ok(ProofHistory::Depth(u64::MAX)),
+                Ok(_) => confirmed_depth = depth,
+                Err(Web3ProxyError::MethodNotFound(_)) => return Ok(ProofHistory::Unsupported),
+                Err(Web3ProxyError::ArchiveRequired { .. }) if depth > 0 => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(ProofHistory::Depth(confirmed_depth))
+    }
+
+    fn proof_history(&self) -> ProofHistory {
+        *self
+            .proof_history
+            .read()
+            .expect("RPC proof history lock poisoned")
+    }
+
     /// TODO: this might be too simple. different nodes can prune differently. its possible we will have a block range
     pub fn block_data_limit(&self) -> U64 {
         U64::from_limbs([self.block_data_limit.load(atomic::Ordering::SeqCst)])
@@ -768,7 +820,15 @@ impl Web3Rpc {
     }
 
     pub fn has_data_for_request(&self, request: &ValidatedRequest, needed_block_num: U64) -> bool {
-        if request.requires_log_history() {
+        if request.inner.method() == "eth_getProof" {
+            match self.proof_history() {
+                ProofHistory::Depth(depth) => {
+                    self.has_data_with_limit(needed_block_num, U64::from(depth))
+                }
+                ProofHistory::Unsupported => false,
+                ProofHistory::Unchecked => self.has_block_data(needed_block_num),
+            }
+        } else if request.requires_log_history() {
             self.has_log_data(needed_block_num)
         } else {
             self.has_block_data(needed_block_num)
@@ -776,6 +836,9 @@ impl Web3Rpc {
     }
 
     pub(super) fn supports_request(&self, request: &ValidatedRequest) -> bool {
+        if request.inner.method() == "eth_getProof" {
+            return !matches!(self.proof_history(), ProofHistory::Unsupported);
+        }
         (!request.requires_simulate() || self.supports_simulate.load(atomic::Ordering::SeqCst))
             && self
                 .trace_method_support
@@ -903,6 +966,21 @@ impl Web3Rpc {
         self.check_log_data_limit()
             .await
             .context(format!("unable to check_log_data_limit of {}", self))?;
+
+        if self.head_observation_publisher.is_some() {
+            match self.probe_proof_history().await {
+                Ok(history) => {
+                    info!(rpc = %self, ?history, "detected eth_getProof history");
+                    *self
+                        .proof_history
+                        .write()
+                        .expect("RPC proof history lock poisoned") = history;
+                }
+                Err(error) => {
+                    warn!(rpc = %self, ?error, "unable to determine eth_getProof history")
+                }
+            }
+        }
 
         info!("successfully connected to {}", self);
 
@@ -1883,6 +1961,7 @@ impl Serialize for Web3Rpc {
             }
         }
 
+        state.serialize_field("proof_history", &self.proof_history())?;
         state.serialize_field(
             "supports_simulate",
             &self.supports_simulate.load(atomic::Ordering::SeqCst),
@@ -2626,6 +2705,37 @@ mod tests {
                     supports_simulate
                 );
             }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn proof_probe_keeps_recent_history_when_archive_proofs_are_unavailable() {
+        super::super::test_support::with_cleanup(async {
+            let mut node = super::super::batch_tests::Harness::new(4, 64).await;
+            let rpc = node.rpc.clone();
+            let check =
+                super::super::test_support::spawn(async move { rpc.probe_proof_history().await });
+            let head = node.next().await;
+            assert_eq!(head.body["method"], "eth_blockNumber");
+            let id = head.body["id"].clone();
+            head.respond(serde_json::json!({"jsonrpc":"2.0","id":id,"result":"0x1000"}));
+            for block in ["latest", "0xfff", "0xff0", "0xfe0"] {
+                let probe = node.next().await;
+                assert_eq!(probe.body["method"], "eth_getProof");
+                assert_eq!(probe.body["params"][2], block);
+                let id = probe.body["id"].clone();
+                if block == "0xfe0" {
+                    probe.respond(serde_json::json!({"jsonrpc":"2.0","id":id,"error":{
+                        "code": -32000,
+                        "message": "State proofs at historical block 4064 are not supported"
+                    }}));
+                } else {
+                    let proof = EIP1186AccountProofResponse::default();
+                    probe.respond(serde_json::json!({"jsonrpc":"2.0","id":id,"result":proof}));
+                }
+            }
+            assert_eq!(check.await.unwrap().unwrap(), ProofHistory::Depth(16));
         })
         .await;
     }
