@@ -1,6 +1,7 @@
 //! Mode contracts exercised through controlled transports and the application routes.
 use super::{
     batch_tests::send_stalled_body,
+    blockchain::BlockHeader,
     fastest_tests::{
         fail, http_request, result, succeed, websocket_client_at, websocket_response,
         websocket_send, without_advancing_time, Fleet,
@@ -12,6 +13,7 @@ use crate::{
     frontend::rpc_proxy_ws::ProxyMode,
     jsonrpc::{SingleRequest, ValidatedRequest},
 };
+use alloy::rpc::types::Header;
 use serde_json::{json, Value};
 use std::sync::{atomic::Ordering, Arc};
 use tokio::time::{timeout, Duration, Instant};
@@ -68,6 +70,43 @@ async fn best_and_fastest_prefer_eligible_primary_over_backup() {
         }
     })
     .await;
+}
+
+#[tokio::test]
+async fn best_and_fastest_retry_pruned_state_after_head_advance() {
+    super::test_support::with_cleanup(async {
+        for mode in [ProxyMode::Best, ProxyMode::Fastest(1)] {
+            for method in ["eth_call", "eth_estimateGas"] {
+                let mut fleet = Fleet::new(2, 2).await;
+                fleet.nodes[0].rpc.block_data_limit.store(32, Ordering::SeqCst);
+                let params = json!([
+                    {"to":"0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2","data":"0x18160ddd"},
+                    "0xb", {}, {}
+                ]);
+                let payload = json!({"jsonrpc":"2.0","id":"prune-race","method":method,"params":params});
+                let call: SingleRequest = sonic_rs::from_str(&payload.to_string()).unwrap();
+                let request = ValidatedRequest::new_with_app(
+                    &fleet.app, mode, None, call.into(),
+                    fleet.app.balanced_rpcs.head_block(), None,
+                ).await.unwrap();
+                let task = fleet.start(request);
+                let selected = fleet.nodes[0].next().await;
+                assert_eq!(selected.body["params"], params);
+                let mut next: Header = Header::default();
+                next.inner.number = 43;
+                fleet.nodes[0].rpc.head_block_sender.as_ref().unwrap()
+                    .send_replace(Some(BlockHeader::new(Arc::new(next))));
+                fail(selected, -32000,
+                    "state not available: historical state 0x6e5d11f01800eeb8114a2bf55958935a632bc2b4702f0390004ecee3b1949e47");
+                let archive = fleet.nodes[1].next().await;
+                assert_eq!(archive.body["params"], params);
+                succeed(archive, json!("0x42"));
+                assert_eq!(result(task).await, json!({"jsonrpc":"2.0","id":"prune-race","result":"0x42"}));
+                assert_eq!(fleet.counts(), [1, 1]);
+                drained(&fleet).await;
+            }
+        }
+    }).await;
 }
 
 #[tokio::test]

@@ -90,6 +90,14 @@ fn history_error_for_request(
     request: &ValidatedRequest,
     error: &JsonRpcErrorData,
 ) -> Option<Web3ProxyError> {
+    let unavailable_state = (error.message.starts_with("historical state ")
+        && error.message.ends_with(" is not available"))
+        || error
+            .message
+            .strip_prefix("state not available: historical state 0x")
+            .is_some_and(|hash| {
+                hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            });
     if request.requires_log_history()
         && error.code == 4444
         && error.message == "pruned history unavailable"
@@ -98,9 +106,7 @@ fn history_error_for_request(
             min: request.min_block_needed(),
             max: request.max_block_needed(),
         })
-    } else if (error.code == -32000
-        && error.message.starts_with("historical state ")
-        && error.message.ends_with(" is not available"))
+    } else if (error.code == -32000 && unavailable_state)
         || (request.inner.method() == "eth_getProof"
             && ((error.code == -32000
                 && error
@@ -1103,6 +1109,7 @@ mod tests {
         for message in [
             "historical state d6997db457c1dea1a45c5913d6edb6d92dd81851615ae86c410484b28cd0ef51 is not available",
             "historical state is not available",
+            "state not available: historical state 0x6e5d11f01800eeb8114a2bf55958935a632bc2b4702f0390004ecee3b1949e47",
         ] {
             let error = JsonRpcErrorData {
                 code: -32000,
@@ -1125,6 +1132,16 @@ mod tests {
             (3, "historical state is not available"),
             (-32000, "historical state is corrupt"),
             (-32000, "unauthorized: historical state is not available"),
+            (-32000, "state not available: historical state corrupt"),
+            (-32000, "state not available: historical state 0x1234"),
+            (
+                3,
+                "state not available: historical state 0x6e5d11f01800eeb8114a2bf55958935a632bc2b4702f0390004ecee3b1949e47",
+            ),
+            (
+                -32000,
+                "state not available: historical state 0x6e5d11f01800eeb8114a2bf55958935a632bc2b4702f0390004ecee3b1949e47: execution reverted",
+            ),
             (
                 -32000,
                 "historical state is not available: execution reverted",
