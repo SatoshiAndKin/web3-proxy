@@ -314,7 +314,9 @@ impl Web3Rpc {
             && (config.ipc_path.is_none()
                 || config.max_backend_batch_items > DEFAULT_MAX_BACKEND_BATCH_ITEMS)
         {
-            return Err(anyhow!("ipc_native_batches requires IPC and at most {DEFAULT_MAX_BACKEND_BATCH_ITEMS} calls per packet"));
+            return Err(anyhow!(
+                "ipc_native_batches requires IPC and at most {DEFAULT_MAX_BACKEND_BATCH_ITEMS} calls per packet"
+            ));
         }
         if !(1..=MAX_IPC_QUERY_CONNECTIONS).contains(&config.ipc_query_connections) {
             return Err(anyhow!(
@@ -812,7 +814,15 @@ impl Web3Rpc {
 
     /// TODO: get rid of this now that consensus rpcs does it
     pub fn has_block_data(&self, needed_block_num: U64) -> bool {
-        self.has_data_with_limit(needed_block_num, self.block_data_limit())
+        let limit = self.block_data_limit();
+        // A finite window includes the head. Leave its oldest boundary out of
+        // scheduling; another head can still prune state after selection.
+        let safe_limit = if limit == U64::MAX {
+            limit
+        } else {
+            limit.saturating_sub(U64::from(1))
+        };
+        self.has_data_with_limit(needed_block_num, safe_limit)
     }
 
     pub fn has_log_data(&self, needed_block_num: U64) -> bool {
@@ -3164,10 +3174,21 @@ mod tests {
         assert!(
             !x.has_block_data(head_block.number() - U64::from(block_data_limit) - U64::from(1),)
         );
-        assert!(x.has_block_data(head_block.number() - U64::from(block_data_limit),));
+        assert!(!x.has_block_data(head_block.number() - U64::from(block_data_limit),));
+        let last_safe_block = head_block.number() - U64::from(block_data_limit) + U64::from(1);
+        assert!(x.has_block_data(last_safe_block));
         assert!(x.has_block_data(head_block.number()));
         assert!(!x.has_block_data(head_block.number() + U64::from(1)));
         assert!(!x.has_block_data(head_block.number() + U64::from(1000)));
+
+        x.head_block_sender
+            .as_ref()
+            .unwrap()
+            .send_replace(Some(BlockHeader::new(Arc::new(header(
+                1_000_001,
+                now + 12,
+            )))));
+        assert!(!x.has_block_data(last_safe_block));
     }
 
     #[test_log::test(tokio::test)]

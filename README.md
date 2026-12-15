@@ -8,6 +8,18 @@ Signed transactions `(eth_sendRawTransaction)` are sent in parallel to the confi
 
 The normal `/` route uses Best mode. It selects eligible RPC servers with the existing latency tiers and load-aware ranking. Eligible primary nodes precede backups. Best retries malformed responses, wrong response IDs, and `-32603 Internal error` on another eligible node within the original deadline. Its other RPC error rules remain in place.
 
+Finite `block_data_limit` windows include the head. Scheduling subtracts one
+block from the advertised depth: a limit of 128 admits state reads at most 127
+blocks behind that backend's observed head. Unlimited archive history is
+unchanged. Log and separately probed proof history keep their own limits.
+
+A backend can advance and prune state after selection. Best and Fastest recognize
+the supported historical-state-unavailable errors, including Geth's
+`state not available: historical state 0x<state-root>`, and retry another capable
+backend within the original deadline. They preserve the request's block pin,
+calldata, overrides and ID. They do not replace its pin with `latest` or retry a
+genuine EVM revert as an archive failure.
+
 At startup and reconnect, each backend uses the existing `eth_simulateV1` capability check and probes each of the nine standard `trace_*` methods. Trace probes use empty arguments: `-32602` confirms that the method exists without executing a trace; `-32601` marks it unsupported.
 
 Best, Fastest, Versus, and batches exclude unsupported backends for that method. Other methods can still use those backends. Best and Fastest can fall back if a method becomes unavailable after the check; `-32601` triggers fallback regardless of its message. If all checked backends lack the method, the proxy returns `-32601`. `/status` includes each backend's `trace_method_support` map. These checks establish method availability, not retained historical trace data.
