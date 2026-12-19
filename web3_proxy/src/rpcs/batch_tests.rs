@@ -1749,6 +1749,59 @@ async fn batch_thousands_of_calls_keep_packet_throughput_after_failure() {
 }
 
 #[tokio::test]
+async fn split_peak_ewma_routes_batch_items_and_singles_by_their_own_samples() {
+    super::test_support::with_cleanup(async {
+        let configure = |rpc: &mut Web3Rpc, single_ms, batch_ms| {
+            let estimate = |ms| {
+                Some(PeakEwmaLatency::spawn(
+                    Duration::from_secs(15),
+                    100,
+                    Duration::from_millis(ms),
+                ))
+            };
+            rpc.peak_latency = estimate(single_ms);
+            rpc.batch_peak_latency = estimate(batch_ms);
+        };
+        let mut singles = Harness::configured("singles", 8, 8, |rpc| configure(rpc, 1, 500)).await;
+        let mut batches = Harness::configured("batches", 8, 8, |rpc| configure(rpc, 500, 1)).await;
+        add_backend(&singles.app, vec![singles.rpc.clone(), batches.rpc.clone()]);
+
+        let app = singles.app.clone();
+        let single = super::test_support::spawn(async move {
+            app.proxy_web3_rpc(
+                ProxyMode::Best,
+                JsonRpcRequestEnum::Single(client_call(7)),
+                None,
+            )
+            .await
+            .unwrap()
+        });
+        let wire = singles.next().await;
+        assert!(wire.body.is_object());
+        wire.succeed();
+        single.await.unwrap();
+
+        // An array with one item takes the single-exchange path. Its request
+        // still ranks and records as part of the batch cohort.
+        let array = singles.start(1);
+        let wire = batches.next().await;
+        assert!(wire.body.is_object());
+        advance_to(Instant::now() + Duration::from_millis(100)).await;
+        wire.succeed();
+        assert_answers(array.await.unwrap(), 1);
+        timeout(Duration::from_secs(1), async {
+            while batches.rpc.peak_latency_for(true).unwrap().latency() < Duration::from_millis(50)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn batch_block_hash_validation_is_bounded_concurrent_and_reused() {
     super::test_support::with_cleanup(async {
         let mut h = Harness::new(128, 64).await;
