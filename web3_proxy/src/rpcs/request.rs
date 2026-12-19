@@ -817,13 +817,6 @@ impl OpenRequestHandle {
         (parallel_packets / per_item.as_secs_f64()).round().max(1.0) as usize
     }
 
-    pub(crate) fn useful_batch_width(&self, pending: usize) -> usize {
-        self.packet_width(
-            self.request.rpc.request_permits.available() + self.permit.num_permits(),
-            pending,
-        )
-    }
-
     pub(crate) fn observe_batch_throughput(
         rpc: &Web3Rpc,
         sent: usize,

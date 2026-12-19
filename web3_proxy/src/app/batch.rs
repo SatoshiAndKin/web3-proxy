@@ -310,30 +310,38 @@ impl App {
             if had_reservations && ready.is_empty() {
                 continue;
             }
-            // Keep the native packet preference if one ready packet can serve
-            // the remaining work. For larger batches, include ready backends
-            // that can process individual calls alongside the native packets.
-            let score_throughput = self.config.batch_throughput_scoring
-                && ready.len() > 1
-                && ready
-                    .iter()
-                    .all(|handle| handle.useful_batch_width(pending.len()) < pending.len());
-            if !score_throughput && ready.iter().any(OpenRequestHandle::supports_batch) {
-                ready.retain(OpenRequestHandle::supports_batch);
+            // Fill ready native batch capacity first. The throughput policy
+            // can start spill work immediately if native permits run out.
+            let mut spill = Vec::new();
+            if ready.iter().any(OpenRequestHandle::supports_batch) {
+                if self.config.batch_throughput_scoring {
+                    (ready, spill) = std::mem::take(&mut ready)
+                        .into_iter()
+                        .partition(OpenRequestHandle::supports_batch);
+                } else {
+                    ready.retain(OpenRequestHandle::supports_batch);
+                }
             }
             let dispatched = !ready.is_empty();
-            if dispatched {
-                let lengths = weighted_batch_lengths(
-                    pending.len(),
-                    ready.iter().map(|handle| {
-                        if score_throughput {
-                            handle.estimated_batch_throughput(pending.len())
-                        } else {
-                            handle.batch_capacity()
-                        }
-                    }),
-                );
-                for (mut handle, mut remaining) in ready.drain(..).zip(lengths) {
+            for cohort in [std::mem::take(&mut ready), spill] {
+                if cohort.is_empty() || pending.is_empty() {
+                    continue;
+                }
+                let lengths = if self.config.batch_throughput_scoring && cohort.len() == 1 {
+                    vec![pending.len()]
+                } else {
+                    weighted_batch_lengths(
+                        pending.len(),
+                        cohort.iter().map(|handle| {
+                            if self.config.batch_throughput_scoring {
+                                handle.estimated_batch_throughput(pending.len())
+                            } else {
+                                handle.batch_capacity()
+                            }
+                        }),
+                    )
+                };
+                for (mut handle, mut remaining) in cohort.into_iter().zip(lengths) {
                     let rpc = handle.clone_connection();
                     while remaining > 0 {
                         let count = handle.reserve_batch_size(remaining);

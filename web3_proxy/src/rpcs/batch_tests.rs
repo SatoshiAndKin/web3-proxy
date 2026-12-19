@@ -1782,6 +1782,36 @@ async fn large_batch_allocates_more_calls_to_the_backend_with_higher_item_throug
 }
 
 #[tokio::test]
+async fn batch_throughput_only_spills_work_after_native_capacity_is_reserved() {
+    super::test_support::with_cleanup(async {
+        let mut http = Harness::new(2, 2).await;
+        let mut ws = WebSocketHarness::new(2).await;
+        Arc::get_mut(&mut http.app)
+            .unwrap()
+            .config
+            .batch_throughput_scoring = true;
+        add_backend(&http.app, vec![http.rpc.clone(), ws.rpc.clone()]);
+
+        let task = http.start(6);
+        let first = http.next().await;
+        let second = http.next().await;
+        // The two remaining calls can start while both HTTP permits are held.
+        let spill_one = ws.next().await;
+        let spill_two = ws.next().await;
+        assert_eq!(packet_params(&first).len(), 2);
+        assert_eq!(packet_params(&second).len(), 2);
+        first.succeed();
+        second.succeed();
+        spill_one.succeed();
+        spill_two.succeed();
+        assert_answers(task.await.unwrap(), 6);
+        assert_eq!(http.rpc.backend_batch_requests.load(Ordering::Relaxed), 2);
+        ws.completed(2);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn batch_block_hash_validation_is_bounded_concurrent_and_reused() {
     super::test_support::with_cleanup(async {
         let mut h = Harness::new(128, 64).await;
