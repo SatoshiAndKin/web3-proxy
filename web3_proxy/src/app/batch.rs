@@ -146,13 +146,18 @@ async fn send_packet(
     handle: OpenRequestHandle,
     indices: Vec<usize>,
     requests: Vec<Arc<ValidatedRequest>>,
+    measure_throughput: bool,
 ) -> (
     Vec<usize>,
     Arc<Web3Rpc>,
     Web3ProxyResult<Vec<Web3ProxyResult<ParsedResponse>>>,
 ) {
     let rpc = handle.clone_connection();
+    let start = measure_throughput.then(Instant::now);
     let result = handle.request_batch(&requests).await;
+    if let Some(start) = start {
+        OpenRequestHandle::observe_batch_throughput(&rpc, requests.len(), start.elapsed(), &result);
+    }
     (indices, rpc, result)
 }
 
@@ -305,16 +310,28 @@ impl App {
             if had_reservations && ready.is_empty() {
                 continue;
             }
-            // Use ready HTTP capacity first. If HTTP cannot take the remaining
-            // work, other transports take calls from this same queue, one per slot.
-            if ready.iter().any(OpenRequestHandle::supports_batch) {
+            // Keep the native packet preference if one ready packet can serve
+            // the remaining work. For larger batches, include ready backends
+            // that can process individual calls alongside the native packets.
+            let score_throughput = self.config.batch_throughput_scoring
+                && ready.len() > 1
+                && ready
+                    .iter()
+                    .all(|handle| handle.useful_batch_width(pending.len()) < pending.len());
+            if !score_throughput && ready.iter().any(OpenRequestHandle::supports_batch) {
                 ready.retain(OpenRequestHandle::supports_batch);
             }
             let dispatched = !ready.is_empty();
             if dispatched {
                 let lengths = weighted_batch_lengths(
                     pending.len(),
-                    ready.iter().map(OpenRequestHandle::batch_capacity),
+                    ready.iter().map(|handle| {
+                        if score_throughput {
+                            handle.estimated_batch_throughput(pending.len())
+                        } else {
+                            handle.batch_capacity()
+                        }
+                    }),
                 );
                 for (mut handle, mut remaining) in ready.drain(..).zip(lengths) {
                     let rpc = handle.clone_connection();
@@ -329,7 +346,12 @@ impl App {
                         }
                         remaining -= indices.len();
                         let requests = indices.iter().map(|&i| calls[i].request.clone()).collect();
-                        running.push(send_packet(handle, indices, requests));
+                        running.push(send_packet(
+                            handle,
+                            indices,
+                            requests,
+                            self.config.batch_throughput_scoring,
+                        ));
                         if remaining == 0 {
                             break;
                         }

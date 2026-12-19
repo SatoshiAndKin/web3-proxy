@@ -5,6 +5,9 @@ chain_id = 1
 # The normal / route stays in Best mode. Reload applies to new requests.
 fastest_rpcs = 2
 
+# Share large eth_call arrays according to observed backend item throughput.
+# batch_throughput_scoring = false
+
 # combined byte limit for full and hash-only block responses (256 MiB)
 block_cache_max_bytes = 268435456
 

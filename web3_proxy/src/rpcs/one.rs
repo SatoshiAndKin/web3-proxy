@@ -1,4 +1,5 @@
 //! Rate-limited communication with a web3 provider.
+use super::batch_throughput::BatchThroughput;
 use super::blockchain::{
     ArcHeader, BlockHeader, BlockHydrationCoordinator, BlockResponseCache, BlockResponseCacheKey,
     BlocksByHashCache, BlocksByNumberCache, CachedBlockResponse, HeadObservationPublisher,
@@ -113,8 +114,12 @@ impl RequestPermits {
             .ok()
     }
 
+    pub(super) fn available(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+
     pub(super) fn has_capacity(&self) -> bool {
-        self.semaphore.available_permits() > 0
+        self.available() > 0
     }
 
     pub(super) fn max_backend_batch_items(&self) -> usize {
@@ -207,6 +212,7 @@ pub struct Web3Rpc {
     /// Track peak request latency
     /// peak_latency is only inside an Option so that the "Default" derive works. it will always be set.
     pub(super) peak_latency: Option<PeakEwmaLatency>,
+    pub(super) batch_throughput: BatchThroughput,
     /// Automatically set priority based on request latency and active requests
     pub(super) tier: AtomicU32,
     /// Track total requests served.
@@ -398,6 +404,7 @@ impl Web3Rpc {
             max_head_block_age,
             name,
             peak_latency: Some(peak_latency),
+            batch_throughput: BatchThroughput::default(),
             request_permits: RequestPermits::new(
                 config.max_concurrent_requests,
                 config.max_backend_batch_items,

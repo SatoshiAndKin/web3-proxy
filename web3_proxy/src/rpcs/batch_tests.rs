@@ -1749,6 +1749,39 @@ async fn batch_thousands_of_calls_keep_packet_throughput_after_failure() {
 }
 
 #[tokio::test]
+async fn large_batch_allocates_more_calls_to_the_backend_with_higher_item_throughput() {
+    super::test_support::with_cleanup(async {
+        let mut fast = Harness::named("fast", 8, 8).await;
+        let mut slow = Harness::named("slow", 8, 8).await;
+        Arc::get_mut(&mut fast.app)
+            .unwrap()
+            .config
+            .batch_throughput_scoring = true;
+        add_backend(&fast.app, vec![fast.rpc.clone(), slow.rpc.clone()]);
+        fast.rpc
+            .batch_throughput
+            .observe(8, 8, Duration::from_millis(2));
+        slow.rpc
+            .batch_throughput
+            .observe(8, 8, Duration::from_millis(8));
+
+        let task = fast.start(12);
+        let (fast_packet, slow_packet) = tokio::join!(fast.next(), slow.next());
+        assert_eq!(packet_params(&fast_packet).len(), 8);
+        assert_eq!(packet_params(&slow_packet).len(), 2);
+        fast_packet.succeed();
+        slow_packet.succeed();
+
+        let remainder = fast.next().await;
+        assert_eq!(packet_params(&remainder).len(), 2);
+        remainder.succeed();
+        assert_answers(task.await.unwrap(), 12);
+        assert!(fast.rpc.batch_throughput.time_per_item(2).is_some());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn batch_block_hash_validation_is_bounded_concurrent_and_reused() {
     super::test_support::with_cleanup(async {
         let mut h = Harness::new(128, 64).await;
