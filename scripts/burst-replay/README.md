@@ -50,6 +50,16 @@ The offline preflight validates the inputs. A run starts with private canary sta
 
 The private results directory must be new. The runner saves raw windows in `record.json` and detailed comparisons in `summary.json`. It records backend identities and activity, host load, per-rotation throughput, and batch p95 and p99. It rejects oracle errors, missing trials, unequal offered workload, changed backend identities, and changes to the observed latency-queue drop counters. Image and config identities are operator-verified manifest inputs. The benchmark reports a canary comparison against production backends. Its HTTP timings exclude the public ingress path.
 
+The Linux measurement host needs CPU PSI in `/proc/pressure/cpu`. Each measured
+window records host busy time, the percentage of time at least one task waited
+for CPU, and the median and peak runnable task counts sampled every half second.
+Runnable counts include tasks currently executing. The report keeps all
+rotations and separately counts host-comparable pairs. It flags a pair when
+busy time differs by more than 5 percentage points, CPU PSI by more than 3
+points, or the median runnable count by more than 12 tasks. A flagged pair
+remains visible in the raw results. Earlier records can still be summarized,
+with host comparability reported as unavailable.
+
 ## Validate locally
 
 ```sh
