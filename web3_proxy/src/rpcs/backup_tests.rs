@@ -789,3 +789,184 @@ async fn review_best_primary_capacity_wait_after_backup_failure_keeps_deadline()
     })
     .await;
 }
+
+#[tokio::test]
+async fn backup_first_batch_and_singles_wait_for_primary_consensus() {
+    super::test_support::with_cleanup(async {
+        for (path, batched) in [
+            ("/", false),
+            ("/", true),
+            ("/fastest", false),
+            ("/versus", false),
+        ] {
+            let mut fleet = Fleet::with_backups(
+                1,
+                2,
+                AppConfig {
+                    max_head_block_lag: Some(U64::from(1)),
+                    ..AppConfig::default()
+                },
+                &[1],
+            )
+            .await;
+            rank(&fleet, 100, 101, 1).await;
+            let (port, server) = fleet.frontend().await;
+            let call = |id| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "eth_call",
+                    "params": [{"to": "0x0000000000000000000000000000000000000000"}, "0x65"]
+                })
+            };
+            let task = http_request(
+                port,
+                path,
+                if batched {
+                    json!([call(1), call(2)])
+                } else {
+                    call(1)
+                },
+            );
+            fleet.nodes[0].quiet().await;
+            fleet.nodes[1].quiet().await;
+            assert!(
+                !task.is_finished(),
+                "{path} returned before primary catch-up"
+            );
+            assert_eq!(fleet.counts(), [0, 0]);
+
+            rank(&fleet, 101, 101, 1).await;
+            let primary = fleet.nodes[0].next().await;
+            if batched {
+                assert!(primary.body.is_array());
+                answer_packet(primary);
+            } else {
+                assert_eq!(primary.body["params"][1], "0x65");
+                succeed(primary, json!("0x00"));
+            }
+            let response = timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
+            if batched {
+                assert_eq!(response[0]["result"], "0x00");
+                assert_eq!(response[1]["result"], "0x00");
+            } else {
+                assert_eq!(response["result"], "0x00");
+            }
+            drained(&fleet).await;
+            assert_eq!(fleet.counts(), if batched { [2, 0] } else { [1, 0] });
+            drop(server);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn backup_first_wait_keeps_the_original_connection_deadline() {
+    super::test_support::with_cleanup(async {
+        let fleet = Fleet::with_backups(1, 2, AppConfig::default(), &[1]).await;
+        rank(&fleet, 100, 101, 1).await;
+        let call = SingleRequest::new(
+            1u64.into(),
+            "eth_getCode".into(),
+            sonic_rs::json!(["0x0000000000000000000000000000000000000000", "0x65"]),
+        )
+        .unwrap();
+        let result = timeout(
+            Duration::from_secs(1),
+            ValidatedRequest::new_batch_item(
+                &fleet.app,
+                ProxyMode::Best,
+                call,
+                fleet.app.balanced_rpcs.head_block(),
+                None,
+                Instant::now() - Duration::from_secs(11),
+            ),
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(result, Err(Web3ProxyError::Timeout(None))));
+        assert_eq!(fleet.counts(), [0, 0]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn backup_first_wait_ends_when_backup_wins_consensus_after_outage() {
+    super::test_support::with_cleanup(async {
+        let mut fleet = Fleet::with_backups(1, 2, AppConfig::default(), &[1]).await;
+        rank(&fleet, 100, 101, 1).await;
+        let (port, server) = fleet.frontend().await;
+        let task = http_request(
+            port,
+            "/",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "eth_getCode",
+                "params": ["0x0000000000000000000000000000000000000000", "0x65"]
+            }),
+        );
+        fleet.nodes[0].quiet().await;
+        fleet.nodes[1].quiet().await;
+        assert!(!task.is_finished());
+
+        fleet.nodes[0].rpc.healthy.store(false, Ordering::SeqCst);
+        rank(&fleet, 100, 101, 1).await;
+        let backup = fleet.nodes[1].next().await;
+        assert_eq!(backup.body["params"][1], "0x65");
+        succeed(backup, json!("0xbeef"));
+        let response = timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response["result"], "0xbeef");
+        assert_eq!(fleet.counts(), [0, 1]);
+        drained(&fleet).await;
+        drop(server);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unrelated_backup_and_out_of_window_blocks_do_not_wait() {
+    super::test_support::with_cleanup(async {
+        let fleet = Fleet::with_backups(
+            1,
+            2,
+            AppConfig {
+                max_head_block_lag: Some(U64::from(1)),
+                ..AppConfig::default()
+            },
+            &[1],
+        )
+        .await;
+        let mut unrelated = fork_head(101).0.as_ref().clone();
+        unrelated.inner.parent_hash = B256::repeat_byte(0xfe);
+        rank_heads(
+            &fleet,
+            [head(100), BlockHeader::new(Arc::new(unrelated))],
+            1,
+        )
+        .await;
+
+        let pool = &fleet.app.balanced_rpcs;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(pool
+            .wait_for_backup_first_head(&head(100), U64::from(101), deadline)
+            .await
+            .unwrap()
+            .is_none());
+
+        rank(&fleet, 100, 101, 1).await;
+        assert!(pool
+            .wait_for_backup_first_head(&head(100), U64::from(102), deadline)
+            .await
+            .unwrap()
+            .is_none());
+    })
+    .await;
+}

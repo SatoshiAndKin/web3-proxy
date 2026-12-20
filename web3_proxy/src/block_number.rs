@@ -10,6 +10,7 @@ use alloy::rpc::types::BlockNumberOrTag;
 use derive_more::From;
 use serde::Serialize;
 use sonic_rs::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Value};
+use tokio::time::Instant;
 use tracing::{debug, error, trace, warn};
 
 pub fn block_number_to_u64(block_num: BlockNumberOrTag, latest_block: U64) -> (U64, bool) {
@@ -290,6 +291,34 @@ fn get_block_param_id(method: &str) -> Option<usize> {
 }
 
 impl RequestBlocks {
+    /// Wait before resolving a future explicitly pinned selector against an old head.
+    pub(crate) async fn for_routing(
+        request: &mut SingleRequest,
+        head_block: &mut Option<BlockHeader>,
+        app: Option<&App>,
+        connect_deadline: Instant,
+    ) -> Web3ProxyResult<Self> {
+        let mut blocks = Self::try_new(request, head_block.as_ref(), app).await;
+        let requested = match &blocks {
+            Err(Web3ProxyError::UnknownBlockNumber { unknown, .. }) => Some(*unknown),
+            Ok(Self::Range { to_block, .. }) => Some(to_block.num()),
+            _ => None,
+        };
+
+        if let (Some(app), Some(pinned), Some(requested)) = (app, head_block.as_ref(), requested) {
+            if let Some(accepted) = app
+                .balanced_rpcs
+                .wait_for_backup_first_head(pinned, requested, connect_deadline)
+                .await?
+            {
+                *head_block = Some(accepted);
+                blocks = Self::try_new(request, head_block.as_ref(), Some(app)).await;
+            }
+        }
+
+        Self::resolve(blocks, request, head_block.as_ref())
+    }
+
     /// Find and normalize the block range that the request needs.
     /// Invalid or too-large ranges still return an error.
     pub async fn new<'a>(
@@ -297,7 +326,16 @@ impl RequestBlocks {
         head_block: Option<&'a BlockHeader>,
         app: Option<&'a App>,
     ) -> Web3ProxyResult<Self> {
-        match Self::try_new(request, head_block, app).await {
+        let blocks = Self::try_new(request, head_block, app).await;
+        Self::resolve(blocks, request, head_block)
+    }
+
+    fn resolve(
+        blocks: Web3ProxyResult<Self>,
+        request: &SingleRequest,
+        head_block: Option<&BlockHeader>,
+    ) -> Web3ProxyResult<Self> {
+        match blocks {
             x @ Ok(_) => return x,
             Err(Web3ProxyError::UnhandledMethod(_)) => {
                 debug!(method = %request.method, "RPC method has no block routing rule");

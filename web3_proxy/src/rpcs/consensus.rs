@@ -224,6 +224,18 @@ impl RankedRpcs {
         None
     }
 
+    pub(super) fn has_backup_descendant_at(&self, block: U64) -> bool {
+        !self.backups_needed
+            && self.synced.iter().any(|rpc| {
+                rpc.backup
+                    && rpc.healthy.load(atomic::Ordering::SeqCst)
+                    && self
+                        .head_numbers
+                        .get(&rpc.name)
+                        .is_some_and(|head| *head >= block)
+            })
+    }
+
     pub fn for_request(&self, web3_request: &Arc<ValidatedRequest>) -> Option<RpcsForRequest> {
         if self.num_active_rpcs() == 0 {
             return None;
