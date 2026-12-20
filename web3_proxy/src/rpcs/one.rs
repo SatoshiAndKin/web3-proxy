@@ -210,6 +210,7 @@ pub struct Web3Rpc {
     pub(super) peak_latency: Option<PeakEwmaLatency>,
     /// Separate estimator for client batch items when configured.
     pub(super) batch_peak_latency: Option<PeakEwmaLatency>,
+    pub(super) batch_peak_ewma_per_item: bool,
     /// Automatically set priority based on request latency and active requests
     pub(super) tier: AtomicU32,
     /// Track total requests served.
@@ -290,6 +291,7 @@ impl Web3Rpc {
         block_hydration: Option<Arc<BlockHydrationCoordinator>>,
         pending_txid_firehose: Option<Arc<DedupedBroadcaster<TxHash>>>,
         max_head_block_age: Duration,
+        batch_peak_ewma_per_item: bool,
     ) -> anyhow::Result<(Arc<Web3Rpc>, Web3ProxyJoinHandle<()>)> {
         let created_at = Instant::now();
 
@@ -347,7 +349,8 @@ impl Web3Rpc {
         let spawn_peak_latency =
             || PeakEwmaLatency::spawn(Duration::from_secs(15), 50_000, Duration::from_secs(1));
         let peak_latency = spawn_peak_latency();
-        let batch_peak_latency = config.split_batch_peak_ewma.then(spawn_peak_latency);
+        let batch_peak_latency =
+            (config.split_batch_peak_ewma || batch_peak_ewma_per_item).then(spawn_peak_latency);
 
         let median_request_latency = RollingQuantileLatency::spawn_median(1_000).await;
 
@@ -406,6 +409,7 @@ impl Web3Rpc {
             name,
             peak_latency: Some(peak_latency),
             batch_peak_latency,
+            batch_peak_ewma_per_item,
             request_permits: RequestPermits::new(
                 config.max_concurrent_requests,
                 config.max_backend_batch_items,
@@ -2015,8 +2019,13 @@ impl Serialize for Web3Rpc {
         if let Some(batch_peak_latency) = &self.batch_peak_latency {
             let peak_ms = batch_peak_latency.latency().as_secs_f32() * 1000.0;
             let weighted_ms = self.weighted_peak_latency_for(true).as_secs_f32() * 1000.0;
-            state.serialize_field("batch_peak_latency_ms", &peak_ms)?;
-            state.serialize_field("batch_weighted_latency_ms", &weighted_ms)?;
+            if self.batch_peak_ewma_per_item {
+                state.serialize_field("batch_peak_service_time_per_item_ms", &peak_ms)?;
+                state.serialize_field("batch_weighted_service_time_per_item_ms", &weighted_ms)?;
+            } else {
+                state.serialize_field("batch_peak_latency_ms", &peak_ms)?;
+                state.serialize_field("batch_weighted_latency_ms", &weighted_ms)?;
+            }
             state.serialize_field("batch_latency_queue", &batch_peak_latency.queue_stats())?;
         }
 

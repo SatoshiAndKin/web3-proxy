@@ -78,6 +78,11 @@ pub struct AppConfig {
     #[serde_inline_default(DEFAULT_FASTEST_RPCS)]
     pub fastest_rpcs: usize,
 
+    /// Use successful items per unit of service time to rank balanced backends
+    /// for client batches. Changing this option requires a restart.
+    #[serde(default)]
+    pub batch_peak_ewma_per_item: bool,
+
     /// erigon defaults to pruning beyond 90,000 blocks
     #[serde_inline_default(90_000u64)]
     pub archive_depth: u64,
@@ -369,6 +374,7 @@ impl Web3RpcConfig {
         block_hydration: Option<Arc<BlockHydrationCoordinator>>,
         pending_txid_firehouse: Option<Arc<DedupedBroadcaster<TxHash>>>,
         max_head_block_age: Duration,
+        batch_peak_ewma_per_item: bool,
     ) -> anyhow::Result<(Arc<Web3Rpc>, Web3ProxyJoinHandle<()>)> {
         if !self.extra.is_empty() {
             // TODO: move this to a `clean` function
@@ -388,6 +394,7 @@ impl Web3RpcConfig {
             block_hydration,
             pending_txid_firehouse,
             max_head_block_age,
+            batch_peak_ewma_per_item,
         )
         .await
     }
@@ -409,6 +416,7 @@ mod tests {
         }))
         .unwrap();
 
+        assert!(!a.batch_peak_ewma_per_item);
         assert_eq!(a.min_synced_rpcs, 1);
         assert_eq!(a.block_cache_max_bytes, 268_435_456);
 

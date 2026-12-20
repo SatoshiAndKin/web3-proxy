@@ -93,6 +93,19 @@ comparison before enabling injection.
 
 ## Performance diagnostics
 
+Set `app.batch_peak_ewma_per_item = true` and restart to rank the balanced
+fleet's backends by estimated service time per successful batch item. The proxy
+takes one sample per backend packet, dividing the exchange time by the number of
+successful results. For example, 12 ms with eight successful results contributes
+1.5 ms per item. Repeating that observation eight times at the same completion
+time gives the time-based EWMA no extra weight. A successful call sent on its
+own contributes its full exchange time. Failed results do not contribute to the
+divisor. The proxy tracks batch items separately from single client requests
+on every balanced backend. In this mode, `/status` reports
+`batch_peak_service_time_per_item_ms`
+and `batch_weighted_service_time_per_item_ms` with `batch_latency_queue`.
+The default retains the packet-latency score and existing status fields.
+
 Each backend in `/status` reports `requests_by_block`. These cumulative
 counters count backend attempts, including retries and individual batch items.
 `latest` counts requests pinned to their validation head. `historical` counts

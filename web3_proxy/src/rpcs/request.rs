@@ -459,7 +459,7 @@ impl BackendRequest {
         started_at: Instant,
     ) -> Vec<Web3ProxyResult<ParsedResponse>> {
         let completed_at = Instant::now();
-        let mut any_success = false;
+        let mut successful_items = 0;
         let results = responses
             .into_iter()
             .zip(requests)
@@ -473,7 +473,10 @@ impl BackendRequest {
                 };
                 match handle.check_response(Ok(response.into()), started_at, completed_at, false) {
                     Ok(jsonrpc::SingleResponse::Parsed(response)) => {
-                        any_success |= matches!(response.payload, ResponsePayload::Success { .. });
+                        successful_items += usize::from(matches!(
+                            response.payload,
+                            ResponsePayload::Success { .. }
+                        ));
                         Ok(response)
                     }
                     Err(error) => Err(error),
@@ -481,16 +484,25 @@ impl BackendRequest {
             })
             .collect();
 
-        // Every item shares the same backend exchange. Feed its RTT to
-        // Peak EWMA once, while keeping the median weighted by successful calls.
-        if any_success {
+        // Every item shares the same backend exchange and contributes its
+        // real latency to the per-call median. Repeating the normalized sample
+        // for each successful item with one completion time adds no EWMA weight.
+        if successful_items != 0 {
+            let elapsed = completed_at.duration_since(started_at);
+            let observation = if self.rpc.batch_peak_ewma_per_item {
+                elapsed
+                    .div_f64(successful_items as f64)
+                    .max(Duration::from_nanos(1))
+            } else {
+                elapsed
+            };
             let sample = requests.iter().find_map(|item| item.perf_sample);
             let mut timing =
                 crate::perf::Stage::new(sample, "batch_peak_ewma_enqueue", &self.rpc.name);
             self.rpc
                 .peak_latency_for(true)
                 .unwrap()
-                .report_at(completed_at.duration_since(started_at), completed_at);
+                .report_at(observation, completed_at);
             timing.finish();
         }
         results
@@ -1413,6 +1425,78 @@ mod tests {
             .expect("sampled batch must time its shared enqueue");
         assert!(event.contains("sample=10") && event.contains("complete=true"));
         assert!(shared.next().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn batch_throughput_score_uses_successful_items_and_leaves_single_score_alone() {
+        let duration = Duration::from_millis;
+        async fn observe(per_item: bool, milliseconds: u64, successes: usize) -> Duration {
+            let peak =
+                || latency::PeakEwmaLatency::spawn(Duration::from_secs(15), 8, Duration::ZERO);
+            let rpc = Arc::new(Web3Rpc {
+                peak_latency: Some(peak()),
+                batch_peak_latency: Some(peak()),
+                batch_peak_ewma_per_item: per_item,
+                median_latency: Some(latency::RollingQuantileLatency::spawn_median(8).await),
+                ..Default::default()
+            });
+            let request = ValidatedRequest::new_internal("eth_call".into(), &json!([]), None, None)
+                .await
+                .unwrap();
+            let backend = super::BackendRequest {
+                web3_request: request.clone(),
+                error_handler: Default::default(),
+                rpc: rpc.clone(),
+                allow_unhealthy: false,
+            };
+            let requests = [request.clone(), request.clone(), request.clone()];
+            let replies = (0..requests.len()).map(|index| {
+                if index < successes {
+                    crate::jsonrpc::ParsedResponse::from_result(
+                        Arc::new(sonic_rs::to_lazyvalue(&"0x1").unwrap()),
+                        request.id(),
+                    )
+                } else {
+                    crate::jsonrpc::ParsedResponse::from_error(
+                        JsonRpcErrorData {
+                            code: 3,
+                            message: "execution reverted".into(),
+                            data: None,
+                        },
+                        request.id(),
+                    )
+                }
+            });
+            assert_eq!(
+                backend
+                    .check_batch_responses(
+                        replies,
+                        &requests,
+                        Instant::now() - Duration::from_millis(milliseconds),
+                    )
+                    .len(),
+                requests.len()
+            );
+            let batch_peak = rpc.peak_latency_for(true).unwrap();
+            assert_eq!(
+                batch_peak.queue_stats().used_capacity,
+                usize::from(successes > 0)
+            );
+            while batch_peak.queue_stats().used_capacity != 0 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(rpc.weighted_peak_latency(), Duration::ZERO);
+            batch_peak.latency()
+        }
+
+        let slow_packet = observe(true, 12, 3).await;
+        let fast_packet = observe(true, 7, 1).await;
+        assert!(slow_packet.abs_diff(duration(4)) < Duration::from_micros(1));
+        assert!(fast_packet.abs_diff(duration(7)) < Duration::from_micros(1));
+        assert!(slow_packet < fast_packet);
+        assert!(observe(true, 12, 2).await.abs_diff(duration(6)) < Duration::from_micros(1));
+        assert_eq!(observe(true, 12, 0).await, Duration::ZERO);
+        assert!(observe(false, 12, 2).await.abs_diff(duration(12)) < Duration::from_micros(1));
     }
 
     #[tokio::test]

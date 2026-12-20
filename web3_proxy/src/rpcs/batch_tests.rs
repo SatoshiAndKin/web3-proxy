@@ -718,6 +718,7 @@ async fn batch_configuration_accepts_independent_positive_limits() {
             None,
             None,
             Duration::from_secs(60),
+            false,
         )
         .await;
         match (result, expected_error) {

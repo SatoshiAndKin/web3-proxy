@@ -400,7 +400,7 @@ async fn ipc_only_configuration_starts_healthy_and_publishes_heads() {
             config, "ipc-only-startup".into(), 1, None, Duration::from_secs(12),
             moka::future::Cache::new(16), moka::future::Cache::new(16),
             new_block_response_cache(1_000_000), Some(HeadObservationPublisher::new(sender)),
-            None, None, Duration::from_secs(60),
+            None, None, Duration::from_secs(60), true,
         ).await.expect("an IPC-only backend must enter the real startup path");
         let cleanup_rpc = rpc.clone();
         let cleanup_heads = heads.clone();
@@ -426,6 +426,10 @@ async fn ipc_only_configuration_starts_healthy_and_publishes_heads() {
         assert_eq!(call::<u64>(&rpc, 7).await, 7);
         assert!(rpc.ipc_provider.load().is_some());
         assert_eq!(status["ipc_pool_size"], 2);
+        assert!(status["batch_peak_service_time_per_item_ms"].as_f64().unwrap() > 0.0);
+        assert!(status["batch_weighted_service_time_per_item_ms"].as_f64().unwrap() > 0.0);
+        assert!(status["batch_latency_queue"].is_object());
+        assert!(status.get("batch_peak_latency_ms").is_none());
         assert_eq!(subscriptions.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(rpc.http_client.is_none() && rpc.ws_provider.load().is_none());
     }).await;
@@ -586,6 +590,7 @@ async fn startup_rejects_a_backend_without_any_transport() {
         None,
         None,
         Duration::from_secs(60),
+        false,
     )
     .await;
     assert_eq!(
@@ -831,6 +836,7 @@ async fn startup_rejects_invalid_ipc_pool_sizes() {
             None,
             None,
             Duration::from_secs(60),
+            false,
         )
         .await;
         assert!(result

@@ -362,19 +362,23 @@ impl App {
 
         let balanced = self
             .balanced_rpcs
-            .apply_server_configs(self, &new_top_config.balanced_rpcs)
+            .apply_server_configs(
+                self,
+                &new_top_config.balanced_rpcs,
+                self.config.batch_peak_ewma_per_item,
+            )
             .await
             .web3_context("updating balanced rpcs");
 
         let protected = self
             .protected_rpcs
-            .apply_server_configs(self, &new_top_config.private_rpcs)
+            .apply_server_configs(self, &new_top_config.private_rpcs, false)
             .await
             .web3_context("updating private_rpcs");
 
         let bundler_4337 = self
             .bundler_4337_rpcs
-            .apply_server_configs(self, &new_top_config.bundler_4337_rpcs)
+            .apply_server_configs(self, &new_top_config.bundler_4337_rpcs, false)
             .await
             .web3_context("updating bundler_4337_rpcs");
 

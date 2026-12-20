@@ -219,6 +219,7 @@ impl Web3Rpcs {
         &self,
         app: &App,
         rpc_configs: &HashMap<String, Web3RpcConfig>,
+        batch_peak_ewma_per_item: bool,
     ) -> Web3ProxyResult<()> {
         // safety checks
         if rpc_configs.len() < app.config.min_synced_rpcs {
@@ -286,6 +287,7 @@ impl Web3Rpcs {
                     Some(self.block_hydration.clone()),
                     self.pending_txid_firehose.clone(),
                     self.max_head_block_age,
+                    batch_peak_ewma_per_item,
                 );
 
                 Some(handle)

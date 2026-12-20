@@ -119,6 +119,29 @@ mod tests {
     use super::{AtomicRttEstimate, RttEstimate};
 
     #[test]
+    fn repeated_observations_at_the_same_time_leave_the_peak_estimate_unchanged() {
+        let now = Instant::now();
+        let completed_at = now + Duration::from_secs(5);
+        let decay_ns = 15_000_000_000.0;
+        let service_time_per_item_ns = 1_500_000.0;
+
+        for initial in [Duration::from_millis(1), Duration::from_millis(6)] {
+            let mut estimate = RttEstimate {
+                update_at: now,
+                rtt: initial,
+            };
+            let once = estimate.update(service_time_per_item_ns, decay_ns, completed_at);
+            assert_ne!(initial, once);
+            for _ in 1..8 {
+                assert_eq!(
+                    estimate.update(service_time_per_item_ns, decay_ns, completed_at),
+                    once
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_rtt_estimate_f32_conversions() {
         let rtt = Duration::from_secs(1);
         let expected = RttEstimate::new(rtt);
