@@ -336,11 +336,15 @@ impl BackendRequest {
         let mut counts = RequestsByBlock::default();
 
         for request in requests {
-            let mut response = request.response.lock().expect("response lock poisoned");
-            response.backend_rpcs.push(self.rpc.clone());
+            request
+                .response
+                .lock()
+                .expect("response lock poisoned")
+                .backend_rpcs
+                .push(self.rpc.clone());
 
             // A range ending at the head can still need historical data.
-            if response.archive_request {
+            if request.requires_archive_history() {
                 counts.historical += 1;
             } else {
                 let oldest = request
@@ -1063,7 +1067,7 @@ mod tests {
         // An attempt counts even when the backend fails to return a response.
         assert!(backend._request::<Arc<OwnedLazyValue>>().await.is_err());
         backend.record_batch(&[unknown.clone(), historical, latest]);
-        unknown.response.lock().unwrap().archive_request = true;
+        unknown.require_archive_history();
         backend.record_attempts(std::iter::once(unknown.as_ref()));
 
         let status = serde_json::to_value(&*rpc).unwrap();

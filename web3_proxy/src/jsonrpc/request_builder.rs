@@ -17,7 +17,10 @@ use std::time::Duration;
 use std::{borrow::Cow, sync::Arc};
 use std::{
     fmt::{self, Display},
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, OnceLock,
+    },
 };
 use tokio::time::Instant;
 
@@ -98,10 +101,6 @@ impl ResponseOrBytes<'_> {
 /// todo: better name.
 /// the inside bits for ValidatedRequest. It's usually in an Arc, so it's not mutable
 pub struct ValidatedResponse {
-    /// TODO: set archive_request during the new instead of after
-    /// TODO: this is more complex than "requires a block older than X height". different types of data can be pruned differently
-    pub archive_request: bool,
-
     /// RPC servers used by this request.
     pub backend_rpcs: Vec<Arc<Web3Rpc>>,
 
@@ -139,6 +138,9 @@ pub struct ValidatedRequest {
     pub head_block: Option<BlockHeader>,
 
     pub response: Mutex<ValidatedResponse>,
+
+    /// The transaction retry can require full history for this request.
+    pub archive_request: AtomicBool,
 
     pub inner: RequestOrMethod,
 
@@ -188,9 +190,9 @@ impl Serialize for ValidatedRequest {
 
         state.serialize_field("elapsed", &self.start_instant.elapsed().as_secs_f32())?;
 
-        let response_lock = self.response.lock().expect("response lock poisoned");
+        state.serialize_field("archive_request", &self.requires_archive_history())?;
 
-        state.serialize_field("archive_request", &response_lock.archive_request)?;
+        let response_lock = self.response.lock().expect("response lock poisoned");
 
         {
             let backend_names = response_lock
@@ -260,6 +262,7 @@ impl ValidatedRequest {
 
         let x = Self {
             response: Mutex::new(Default::default()),
+            archive_request: AtomicBool::new(false),
             request_blocks,
             chain_id,
             connect_timeout,
@@ -382,20 +385,19 @@ impl ValidatedRequest {
 
     #[inline]
     pub fn min_block_needed(&self) -> Option<U64> {
-        let min_block_needed = self.request_blocks.from_block().map(|x| x.num());
+        self.request_blocks
+            .from_block()
+            .map(|block| block.num())
+            .or_else(|| self.requires_archive_history().then_some(U64::ZERO))
+    }
 
-        match min_block_needed {
-            Some(x) => Some(x),
-            None => {
-                let response_lock = self.response.lock().expect("response lock poisoned");
+    pub(crate) fn requires_archive_history(&self) -> bool {
+        self.archive_request.load(Ordering::Relaxed)
+    }
 
-                if response_lock.archive_request {
-                    Some(U64::ZERO)
-                } else {
-                    None
-                }
-            }
-        }
+    pub(crate) fn require_archive_history(&self) {
+        // The flag carries no response state and is only set, never cleared.
+        self.archive_request.store(true, Ordering::Relaxed);
     }
 
     #[inline]
@@ -461,4 +463,44 @@ impl ValidatedRequest {
     }
 
     // TODO: helper function to duplicate? needs to clear request_bytes, and all the atomics tho...
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ValidatedRequest;
+    use crate::block_number::{BlockNumOrHash, RequestBlocks};
+    use alloy::primitives::U64;
+
+    #[test]
+    fn archive_retry_keeps_the_requested_bounds() {
+        let point = ValidatedRequest {
+            request_blocks: RequestBlocks::Point {
+                block_needed: BlockNumOrHash::Num(U64::from(20)),
+            },
+            ..Default::default()
+        };
+        assert_eq!(point.min_block_needed(), None);
+        assert_eq!(
+            serde_json::to_value(&point).unwrap()["archive_request"],
+            false
+        );
+        point.require_archive_history();
+        assert_eq!(point.min_block_needed(), Some(U64::ZERO));
+        assert_eq!(point.max_block_needed(), Some(U64::from(20)));
+        assert_eq!(
+            serde_json::to_value(&point).unwrap()["archive_request"],
+            true
+        );
+
+        let range = ValidatedRequest {
+            request_blocks: RequestBlocks::Range {
+                from_block: BlockNumOrHash::Num(U64::from(10)),
+                to_block: BlockNumOrHash::Num(U64::from(20)),
+            },
+            ..Default::default()
+        };
+        range.require_archive_history();
+        assert_eq!(range.min_block_needed(), Some(U64::from(10)));
+        assert_eq!(range.max_block_needed(), Some(U64::from(20)));
+    }
 }
