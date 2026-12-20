@@ -11,6 +11,7 @@ use sentry::types::Dsn;
 use serde::{de, Deserialize, Deserializer};
 use serde_inline_default::serde_inline_default;
 use std::fmt;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -111,6 +112,9 @@ pub struct AppConfig {
     /// the stats page url for an anonymous user.
     pub redirect_public_url: Option<String>,
 
+    /// IPv4 address for the HTTP and WebSocket listener. Defaults to 0.0.0.0.
+    pub frontend_bind_ip: Option<Ipv4Addr>,
+
     /// Optional Unix socket for HTTP from a same-host ingress.
     /// Its directory and socket path are owned by this proxy.
     pub frontend_unix_socket: Option<PathBuf>,
@@ -146,6 +150,10 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub(crate) fn frontend_tcp_addr(&self, port: u16) -> SocketAddr {
+        SocketAddr::from((self.frontend_bind_ip.unwrap_or(Ipv4Addr::UNSPECIFIED), port))
+    }
+
     /// TODO: this should probably be part of Deserialize
     fn clean(&mut self) {
         if !self.extra.is_empty() {
@@ -284,6 +292,9 @@ pub struct Web3RpcConfig {
     /// Permit JSON-RPC request arrays on this backend's IPC query streams.
     #[serde(default)]
     pub ipc_native_batches: bool,
+    /// Permit JSON-RPC request arrays on WebSocket-only backend query streams.
+    #[serde(default)]
+    pub ws_native_batches: bool,
     /// Track requests from client batch envelopes in a separate Peak EWMA.
     #[serde(default)]
     pub split_batch_peak_ewma: bool,
@@ -329,6 +340,7 @@ impl fmt::Debug for Web3RpcConfig {
             .field("ipc_path", &self.ipc_path)
             .field("ipc_query_connections", &self.ipc_query_connections)
             .field("ipc_native_batches", &self.ipc_native_batches)
+            .field("ws_native_batches", &self.ws_native_batches)
             .field("ipc_allowed_modules", &self.ipc_allowed_modules)
             .field("max_concurrent_requests", &self.max_concurrent_requests)
             .field("max_backend_batch_items", &self.max_backend_batch_items)
@@ -451,7 +463,7 @@ mod tests {
 
         assert_eq!(
             format!("{config:?}"),
-            "Web3RpcConfig { backup: false, block_data_limit: Unknown, log_data_limit: Unknown, disabled: false, display_name: None, http_url: Some(\"[REDACTED]\"), ipc_path: None, ipc_query_connections: 2, ipc_native_batches: false, ipc_allowed_modules: None, max_concurrent_requests: 448, max_backend_batch_items: 64, soft_limit: 1, subscribe_txs: false, ws_url: Some(\"[REDACTED]\"), extra: {} }"
+            "Web3RpcConfig { backup: false, block_data_limit: Unknown, log_data_limit: Unknown, disabled: false, display_name: None, http_url: Some(\"[REDACTED]\"), ipc_path: None, ipc_query_connections: 2, ipc_native_batches: false, ws_native_batches: false, ipc_allowed_modules: None, max_concurrent_requests: 448, max_backend_batch_items: 64, soft_limit: 1, subscribe_txs: false, ws_url: Some(\"[REDACTED]\"), extra: {} }"
         );
     }
 

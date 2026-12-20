@@ -236,12 +236,16 @@ impl BackendRequest {
     }
 
     fn check_submission(&self) -> Web3ProxyResult<()> {
-        if self.web3_request.expired() {
+        self.check_item_submission(&self.web3_request)
+    }
+
+    fn check_item_submission(&self, request: &ValidatedRequest) -> Web3ProxyResult<()> {
+        if request.expired() {
             return Err(Web3ProxyError::Timeout(None));
         }
         if self.rpc.ipc_path.is_some() {
             if let Some(allowed) = &self.rpc.ipc_allowed_modules {
-                let method = self.web3_request.inner.method();
+                let method = request.inner.method();
                 if !method
                     .split_once('_')
                     .is_some_and(|(module, _)| allowed.iter().any(|allowed| allowed == module))
@@ -250,10 +254,7 @@ impl BackendRequest {
                 }
             }
         }
-        if !self
-            .rpc
-            .can_submit(&self.web3_request, self.allow_unhealthy)
-        {
+        if !self.rpc.can_submit(request, self.allow_unhealthy) {
             return Err(Web3ProxyError::NoHandleReady);
         }
         Ok(())
@@ -367,15 +368,16 @@ impl BackendRequest {
             .fetch_add(1, atomic::Ordering::Relaxed);
     }
 
-    async fn ipc_batch(
+    async fn pubsub_batch(
         &self,
         requests: &[Arc<ValidatedRequest>],
     ) -> Web3ProxyResult<Vec<ParsedResponse>> {
-        let pool = self
-            .rpc
-            .ipc_provider
-            .load_full()
-            .context("IPC provider is not connected")?;
+        let pool = if self.rpc.ipc_native_batches {
+            self.rpc.ipc_provider.load_full()
+        } else {
+            self.rpc.ws_query_pool.load_full()
+        }
+        .context("pubsub query pool is not connected")?;
         let query = pool.query_weighted(requests.len());
         let client = query.client();
         let mut positions = hashbrown::HashMap::with_capacity(requests.len());
@@ -405,7 +407,7 @@ impl BackendRequest {
         for reply in replies {
             let index = positions
                 .remove(&reply.id)
-                .context("unknown or duplicate IPC reply ID")?;
+                .context("unknown or duplicate pubsub batch reply ID")?;
             let id = Default::default();
             let parsed = match reply.payload {
                 AlloyResponsePayload::Success(result) => {
@@ -427,7 +429,10 @@ impl BackendRequest {
         }
         ordered
             .into_iter()
-            .map(|item| item.context("missing IPC batch reply").map_err(Into::into))
+            .map(|item| {
+                item.context("missing pubsub batch reply")
+                    .map_err(Into::into)
+            })
             .collect()
     }
 
@@ -789,10 +794,10 @@ impl OpenRequestHandle {
         }
         let permits = &self.request.rpc.request_permits;
         let size = desired.min(permits.max_backend_batch_items());
-        if !self.request.rpc.ipc_native_batches {
+        if !self.request.rpc.supports_pubsub_batch() {
             return size;
         }
-        // Keep the IPC admission budget in logical calls even when several
+        // Keep the pubsub admission budget in logical calls even when several
         // calls share a frame. A partial reservation can still be dispatched.
         if let Some(additional) = permits.try_reserve_additional(size.saturating_sub(1)) {
             self.permit.merge(additional);
@@ -840,7 +845,7 @@ impl OpenRequestHandle {
             mut permit,
         } = self;
         request.web3_request = requests[0].clone();
-        if request.rpc.ipc_native_batches {
+        if request.rpc.supports_pubsub_batch() {
             let reserved = permit.num_permits();
             if requests.len() > reserved {
                 return Err(Web3ProxyError::NoHandleReady);
@@ -849,7 +854,8 @@ impl OpenRequestHandle {
                 drop(permit.split(reserved - requests.len()));
             }
         }
-        if !request.rpc.supports_batch() || (request.rpc.ipc_native_batches && requests.len() == 1)
+        if !request.rpc.supports_batch()
+            || (request.rpc.supports_pubsub_batch() && requests.len() == 1)
         {
             if requests.len() != 1 {
                 return Err(
@@ -862,12 +868,7 @@ impl OpenRequestHandle {
         }
         request.check_submission()?;
         for item in &requests[1..] {
-            if item.expired() {
-                return Err(Web3ProxyError::Timeout(None));
-            }
-            if !request.rpc.can_submit(item, request.allow_unhealthy) {
-                return Err(Web3ProxyError::NoHandleReady);
-            }
+            request.check_item_submission(item)?;
         }
         if Instant::now() >= deadline {
             return Err(Web3ProxyError::Timeout(None));
@@ -875,8 +876,8 @@ impl OpenRequestHandle {
         let _active = ActiveRequestGuard::new(&request.rpc, permit);
         let started_at = Instant::now();
         let result = timeout_at(deadline, async {
-            if request.rpc.ipc_native_batches {
-                let responses = request.ipc_batch(requests).await?;
+            if request.rpc.supports_pubsub_batch() {
+                let responses = request.pubsub_batch(requests).await?;
                 return Ok(request.check_batch_responses(responses, requests, started_at));
             }
             let client = request
