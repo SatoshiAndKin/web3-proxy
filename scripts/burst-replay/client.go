@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -28,9 +29,9 @@ const (
 )
 
 type rpcError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-	Data    string `json:"data"`
+	Code    int             `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data,omitempty"`
 }
 
 type reply struct {
@@ -145,7 +146,23 @@ func matches(actual, expected reply) bool {
 	if expected.Result != nil {
 		return actual.Error == nil && actual.Result != nil && *actual.Result == *expected.Result
 	}
-	return actual.Result == nil && actual.Error != nil && *actual.Error == *expected.Error
+	return actual.Result == nil && actual.Error != nil &&
+		actual.Error.Code == expected.Error.Code && actual.Error.Message == expected.Error.Message &&
+		sameErrorData(actual.Error.Data, expected.Error.Data)
+}
+
+func sameErrorData(actual, expected json.RawMessage) bool {
+	if bytes.Equal(actual, expected) {
+		return true
+	}
+	if len(actual) == 0 || len(expected) == 0 {
+		return false
+	}
+	var a, b any
+	left, right := json.NewDecoder(bytes.NewReader(actual)), json.NewDecoder(bytes.NewReader(expected))
+	left.UseNumber()
+	right.UseNumber()
+	return left.Decode(&a) == nil && right.Decode(&b) == nil && reflect.DeepEqual(a, b)
 }
 
 func validate(replies []reply, p packet) error {
@@ -223,10 +240,11 @@ type offer struct {
 }
 
 type workerResult struct {
-	completed int64
-	packets   int64
-	hist      map[time.Duration]int64
-	err       error
+	completed  int64
+	finishedAt time.Time
+	packets    int64
+	hist       map[time.Duration]int64
+	err        error
 }
 
 type report struct {
@@ -323,7 +341,8 @@ func replay(client *http.Client, target string, packets []packet, maxWidth, work
 				}
 				result.packets++
 				result.completed += int64(len(item.packet.expected))
-				latency := time.Since(item.at)
+				result.finishedAt = time.Now()
+				latency := result.finishedAt.Sub(item.at)
 				bucket := max(1, (latency+bucketWidth-1)/bucketWidth) * bucketWidth
 				result.hist[bucket]++
 			}
@@ -342,10 +361,17 @@ func replay(client *http.Client, target string, packets []packet, maxWidth, work
 		time.Sleep(time.Until(start))
 	}
 	result := issue(jobs, packets, start, duration, rate, probe, &failed)
+	finishedAt := start
+	if probe == 0 {
+		finishedAt = start.Add(duration)
+	}
 	hist := make(map[time.Duration]int64)
 	var firstError error
 	for range workers {
 		worker := <-results
+		if worker.finishedAt.After(finishedAt) {
+			finishedAt = worker.finishedAt
+		}
 		result.Completed += worker.completed
 		result.CompletedPacket += worker.packets
 		for bucket, count := range worker.hist {
@@ -359,7 +385,7 @@ func replay(client *http.Client, target string, packets []packet, maxWidth, work
 		}
 	}
 	result.StartedAt = start.UnixNano()
-	result.ElapsedSeconds = time.Since(start).Seconds()
+	result.ElapsedSeconds = finishedAt.Sub(start).Seconds()
 	result.P95 = percentile(hist, result.CompletedPacket, 95)
 	result.P99 = percentile(hist, result.CompletedPacket, 99)
 	if firstError != nil {

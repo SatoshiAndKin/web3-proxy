@@ -114,3 +114,32 @@ func TestOfferCountsUnsentItemsByActualWidth(t *testing.T) {
 		t.Fatal("unexpected scheduled packet")
 	}
 }
+
+func TestErrorDataPreservesStructureAndPresence(t *testing.T) {
+	expected := reply{Version: "2.0", ID: 1, Error: &rpcError{
+		Code: 3, Message: "execution reverted", Data: json.RawMessage(`{"a":9007199254740993,"b":["0x"]}`),
+	}}
+	for _, test := range []struct {
+		data    string
+		matches bool
+	}{
+		{`{"b":["0x"], "a":9007199254740993}`, true},
+		{`{"b":["0x"], "a":9007199254740992}`, false},
+		{`null`, false},
+		{"", false},
+	} {
+		actual := reply{Version: "2.0", ID: 1, Error: &rpcError{
+			Code: 3, Message: "execution reverted", Data: json.RawMessage(test.data),
+		}}
+		if matches(actual, expected) != test.matches {
+			t.Errorf("wrong oracle decision for %q", test.data)
+		}
+	}
+	expected.Error.Data = nil
+	explicitNull := reply{Version: "2.0", ID: 1, Error: &rpcError{
+		Code: 3, Message: "execution reverted", Data: json.RawMessage(`null`),
+	}}
+	if matches(explicitNull, expected) {
+		t.Fatal("missing error data matched explicit null")
+	}
+}
