@@ -220,7 +220,10 @@ impl From<Level> for RequestErrorHandler {
 
 impl BackendRequest {
     fn delay_reuse_for(&self, duration: Duration) {
-        let retry_at = Instant::now() + duration;
+        self.delay_reuse_until(Instant::now() + duration);
+    }
+
+    fn delay_reuse_until(&self, retry_at: Instant) {
         self.rpc
             .hard_limit_until
             .as_ref()
@@ -260,13 +263,26 @@ impl BackendRequest {
         Ok(())
     }
 
+    fn record_failover_cooldown(&self, duration: Duration) {
+        let retry_at = Instant::now() + duration;
+        {
+            let mut current = self
+                .rpc
+                .failover_until
+                .lock()
+                .expect("failover cooldown lock poisoned");
+            *current = Some(current.map_or(retry_at, |prior| prior.max(retry_at)));
+        }
+        self.delay_reuse_until(retry_at);
+    }
+
     pub fn rate_limit_for(&self, duration: Duration) {
         if self.rpc.backup {
             debug!(?duration, "rate limited on {}!", self.rpc);
         } else {
             warn!(?duration, "rate limited on {}!", self.rpc);
         }
-        self.delay_reuse_for(duration);
+        self.record_failover_cooldown(duration);
     }
 
     /// Just get the response from the provider without any extra handling.
@@ -556,7 +572,19 @@ impl BackendRequest {
             warn!(rpc = %self.rpc, method = %self.web3_request.inner.method(),
                 transport_failure = %transport_failure, elapsed_ms = start.elapsed().as_millis(),
                 "backend transport failed; delaying reuse");
-            self.delay_reuse_for(Duration::from_secs(1));
+            if matches!(
+                transport_failure,
+                BackendTransportFailure::HttpConnect
+                    | BackendTransportFailure::Io {
+                        kind: std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::NotConnected,
+                        ..
+                    }
+            ) {
+                self.record_failover_cooldown(Duration::from_secs(1));
+            } else {
+                self.delay_reuse_for(Duration::from_secs(1));
+            }
         }
     }
 

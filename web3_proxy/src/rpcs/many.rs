@@ -477,6 +477,48 @@ impl Web3Rpcs {
         result
     }
 
+    /// Wait for a backup-first block to become the accepted head before selecting backends.
+    pub(crate) async fn wait_for_backup_first_head(
+        &self,
+        pinned_head: &BlockHeader,
+        requested: U64,
+        deadline: Instant,
+    ) -> Web3ProxyResult<Option<BlockHeader>> {
+        let lag = requested.saturating_sub(pinned_head.number());
+        if lag == U64::ZERO || lag > self.max_head_block_lag {
+            return Ok(None);
+        }
+        let mut rankings = self.watch_ranked_rpcs.subscribe();
+        let Some(current) = rankings.borrow_and_update().clone() else {
+            return Ok(None);
+        };
+        if let Some(head) = current
+            .head_block
+            .as_ref()
+            .filter(|head| head.number() >= requested)
+        {
+            return Ok(Some(head.clone()));
+        }
+        if !current.has_backup_descendant_at(requested) {
+            return Ok(None);
+        }
+
+        let current = tokio::time::timeout_at(
+            deadline,
+            rankings.wait_for(|current| {
+                current
+                    .as_ref()
+                    .and_then(|ranked| ranked.head_block.as_ref())
+                    .is_some_and(|head| head.number() >= requested)
+            }),
+        )
+        .await?
+        .map_err(|_| Web3ProxyError::NoServersSynced)?;
+        Ok(current
+            .as_ref()
+            .and_then(|ranked| ranked.head_block.clone()))
+    }
+
     pub async fn internal_request<P: JsonRpcParams, R: JsonRpcResultData>(
         &self,
         method: Cow<'static, str>,

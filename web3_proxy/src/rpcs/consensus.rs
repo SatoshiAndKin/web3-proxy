@@ -224,6 +224,18 @@ impl RankedRpcs {
         None
     }
 
+    pub(super) fn has_backup_descendant_at(&self, block: U64) -> bool {
+        !self.backups_needed
+            && self.synced.iter().any(|rpc| {
+                rpc.backup
+                    && rpc.healthy.load(atomic::Ordering::SeqCst)
+                    && self
+                        .head_numbers
+                        .get(&rpc.name)
+                        .is_some_and(|head| *head >= block)
+            })
+    }
+
     pub fn for_request(&self, web3_request: &Arc<ValidatedRequest>) -> Option<RpcsForRequest> {
         if self.num_active_rpcs() == 0 {
             return None;
@@ -1073,63 +1085,37 @@ fn best_rpc<'a>(rpc_a: &'a Arc<Web3Rpc>, rpc_b: &'a Arc<Web3Rpc>) -> &'a Arc<Web
 */
 
 impl RpcsForRequest {
-    /// Choose one class of backends. A reserved handle counts as available
-    /// even when it holds that node's last permit. Active attempts keep their
-    /// class so Fastest never fills a primary race with backup requests.
-    pub(crate) fn prefer_backup(
-        &self,
-        exhausted: &HashSet<String>,
-        active_backup: Option<bool>,
-        reserved: Option<&Web3Rpc>,
-    ) -> bool {
-        if let Some(backup) = active_backup {
-            return backup;
+    /// A full primary still owns admission. Transport outages and rate limits
+    /// release that claim.
+    pub(crate) fn prefer_backup(&self, exhausted: &HashSet<String>) -> bool {
+        let now = Instant::now();
+        let candidates = self.inner.iter().chain(&self.outer);
+        if candidates.clone().any(|rpc| {
+            !rpc.backup
+                && rpc.can_serve_request(&self.request)
+                && rpc.failover_retry_at(now).is_none()
+        }) {
+            return false;
         }
-        let eligible = |rpc: &&Arc<Web3Rpc>| {
-            !exhausted.contains(&rpc.name) && rpc.can_submit(&self.request, false)
-        };
-        let available = |rpc: &&Arc<Web3Rpc>| {
-            eligible(rpc)
-                && (rpc.request_permits.has_capacity()
-                    || reserved.is_some_and(|node| std::ptr::eq(node, rpc.as_ref())))
-        };
-        if self
-            .inner
-            .iter()
-            .chain(&self.outer)
-            .any(|rpc| !rpc.backup && available(&rpc))
-        {
-            false
-        } else if self
-            .inner
-            .iter()
-            .chain(&self.outer)
-            .any(|rpc| rpc.backup && available(&rpc))
-        {
-            true
-        } else if self
-            .inner
-            .iter()
-            .chain(&self.outer)
-            .any(|rpc| !rpc.backup && eligible(&rpc))
-        {
-            false
-        } else if self
-            .inner
-            .iter()
-            .chain(&self.outer)
-            .any(|rpc| rpc.backup && eligible(&rpc))
-        {
-            true
-        } else {
-            // Keep cooldown and health recovery waits when neither class can
-            // currently serve the request.
-            !self
-                .inner
-                .iter()
-                .chain(&self.outer)
-                .any(|rpc| !rpc.backup && !exhausted.contains(&rpc.name))
+        if candidates.clone().any(|rpc| {
+            rpc.backup && !exhausted.contains(&rpc.name) && rpc.can_submit(&self.request, false)
+        }) {
+            return true;
         }
+        // If both classes are unavailable, preserve primary recovery waits.
+        !candidates
+            .clone()
+            .any(|rpc| !rpc.backup && !exhausted.contains(&rpc.name))
+    }
+
+    pub(crate) fn primary_recovery_at(&self) -> Option<Instant> {
+        let now = Instant::now();
+        self.inner
+            .iter()
+            .chain(&self.outer)
+            .filter(|rpc| !rpc.backup && rpc.can_serve_request(&self.request))
+            .filter_map(|rpc| rpc.failover_retry_at(now))
+            .min()
     }
 
     pub(crate) fn can_use(
@@ -1137,10 +1123,14 @@ impl RpcsForRequest {
         rpc: &Web3Rpc,
         exhausted: &HashSet<String>,
         active_backup: Option<bool>,
-        reserved: Option<&Web3Rpc>,
     ) -> bool {
-        !exhausted.contains(&rpc.name)
-            && rpc.backup == self.prefer_backup(exhausted, active_backup, reserved)
+        if exhausted.contains(&rpc.name) || active_backup.is_some_and(|backup| rpc.backup != backup)
+        {
+            return false;
+        }
+        // Leave attempts already in flight alone. A recovering primary
+        // can stop new backup attempts without joining the active backup race.
+        active_backup == Some(false) || rpc.backup == self.prefer_backup(exhausted)
     }
 
     pub(crate) fn connections(&self) -> Vec<Arc<Web3Rpc>> {
@@ -1160,11 +1150,11 @@ impl RpcsForRequest {
             let mut watching = true;
             let mut exhausted = HashSet::new();
             'admission: while if opened_any { !self.request.expired() } else { !self.request.connect_timeout() } {
-                let mut earliest_retry_at: Option<Instant> = None;
+                let mut earliest_retry_at = self.primary_recovery_at();
                 let mut wait_for_sync = Vec::new();
                 let mut wait_for_capacity = Vec::new();
                 for rpc in self.inner.iter().chain(&self.outer) {
-                    if !self.can_use(rpc, &exhausted, None, None) { continue; }
+                    if !self.can_use(rpc, &exhausted, None) { continue; }
                     match rpc.try_request_handle(&self.request, None, false).await {
                         Ok(OpenRequestResult::Handle(handle)) => {
                             opened_any = true;
@@ -1177,7 +1167,7 @@ impl RpcsForRequest {
                             // A failed attempt can expose primaries skipped earlier
                             // in this pass. Rebuild admission and capacity waits after
                             // progress or a class change, retaining the same deadline.
-                            if attempted || rpc.backup != self.prefer_backup(&exhausted, None, None) {
+                            if attempted || rpc.backup != self.prefer_backup(&exhausted) {
                                 continue 'admission;
                             }
                             let now = Instant::now();
@@ -1208,7 +1198,7 @@ impl RpcsForRequest {
                     handle = async { select_all(wait_for_capacity).await.0 }, if !wait_for_capacity.is_empty() => {
                         if let Ok(handle) = handle {
                             let rpc = handle.clone_connection();
-                            if !self.can_use(&rpc, &exhausted, None, Some(&rpc)) || !rpc.can_submit(&self.request, false) {
+                            if !self.can_use(&rpc, &exhausted, None) || !rpc.can_submit(&self.request, false) {
                                 continue;
                             }
                             let submitted = self.request.backend_rpcs_used().len();
