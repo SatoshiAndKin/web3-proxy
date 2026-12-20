@@ -364,6 +364,8 @@ Give `--stop-after` a total request count. The duration form, such as `--stop-af
 
 The `ethspam` `--rpc` endpoint supplies current chain data for generated requests. The final `versus` URL is the load-test target. To keep the initial `eth_getBlockByNumber` request out of the proxy results, give `ethspam` a direct RPC endpoint for the same chain. The `--method` option replaces the default method map, so specify each method that you want with a positive weight. Do not set `--ratelimit` for a throughput test because it can prevent `versus` from keeping all workers busy.
 
+For matched canary burst trials, use the [production-backed replay harness](scripts/burst-replay/README.md).
+
 ### Repeatable proxy-overhead measurement
 
 Build the controlled-backend server and fixed-arrival-rate client in release mode:
