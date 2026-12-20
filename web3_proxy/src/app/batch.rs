@@ -189,7 +189,7 @@ impl App {
             let mut wake_at = pending.next_deadline();
 
             let first = pending.iter().next().copied();
-            let candidates = if let Some(first) = first {
+            if let Some(first) = first {
                 let request = &calls[first].request;
                 if !found_backend && request.connect_timeout() {
                     for index in pending.take(pending.len(), |_| true) {
@@ -288,25 +288,17 @@ impl App {
                         Ok(OpenRequestResult::Failed) | Err(_) => {}
                     }
                 }
-                candidates
-            } else {
-                None
-            };
+            }
 
             let had_reservations = !ready.is_empty();
-            if had_reservations && matches!(updates.has_changed(), Ok(true)) {
-                continue;
-            }
-            // Calls on this path share a method, head and block range. Reuse
-            // the ranking for this pass, but check live admission state and
-            // each call's retry exclusions before spending a reservation.
             ready.retain(|handle| {
                 let rpc = handle.clone_connection();
-                candidates.as_ref().is_some_and(|candidates| {
-                    candidates.contains_connection(&rpc)
-                        && first.is_some_and(|i| rpc.can_submit(&calls[i].request, false))
-                        && pending.iter().any(|&i| {
+                pending.iter().any(|&i| {
+                    self.balanced_rpcs
+                        .rpcs_for_request(&calls[i].request)
+                        .is_ok_and(|candidates| {
                             candidates.can_use(&rpc, &calls[i].exhausted, None, Some(&rpc))
+                                && rpc.can_submit(&calls[i].request, false)
                         })
                 })
             });

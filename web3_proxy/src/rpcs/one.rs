@@ -846,15 +846,20 @@ impl Web3Rpc {
     }
 
     pub(super) fn supports_request(&self, request: &ValidatedRequest) -> bool {
-        if request.inner.method() == "eth_getProof" {
+        let method = request.inner.method();
+        if method == "eth_getProof" {
             return !matches!(self.proof_history(), ProofHistory::Unsupported);
         }
-        (!request.requires_simulate() || self.supports_simulate.load(atomic::Ordering::SeqCst))
-            && self
+        if request.requires_simulate() && !self.supports_simulate.load(atomic::Ordering::SeqCst) {
+            return false;
+        }
+        // The capability probe only populates entries for TRACE_METHODS.
+        !TRACE_METHODS.contains(&method)
+            || self
                 .trace_method_support
                 .read()
                 .expect("RPC trace capability lock poisoned")
-                .get(request.inner.method())
+                .get(method)
                 .copied()
                 .unwrap_or(true)
     }

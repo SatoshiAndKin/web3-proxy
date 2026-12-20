@@ -1142,13 +1142,6 @@ impl RpcsForRequest {
             && rpc.backup == self.prefer_backup(exhausted, active_backup, reserved)
     }
 
-    pub(crate) fn contains_connection(&self, rpc: &Arc<Web3Rpc>) -> bool {
-        self.inner
-            .iter()
-            .chain(&self.outer)
-            .any(|other| Arc::ptr_eq(other, rpc))
-    }
-
     pub(crate) fn connections(&self) -> Vec<Arc<Web3Rpc>> {
         if matches!(self.request.proxy_mode(), ProxyMode::Versus) {
             self.inner.clone()
