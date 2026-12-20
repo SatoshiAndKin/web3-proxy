@@ -488,8 +488,7 @@ impl BackendRequest {
             let mut timing =
                 crate::perf::Stage::new(sample, "batch_peak_ewma_enqueue", &self.rpc.name);
             self.rpc
-                .peak_latency
-                .as_ref()
+                .peak_latency_for(true)
                 .unwrap()
                 .report_at(completed_at.duration_since(started_at), completed_at);
             timing.finish();
@@ -602,8 +601,7 @@ impl BackendRequest {
             );
             if report_peak {
                 self.rpc
-                    .peak_latency
-                    .as_ref()
+                    .peak_latency_for(self.web3_request.batch_item)
                     .unwrap()
                     .report_at(latency, completed_at);
             }

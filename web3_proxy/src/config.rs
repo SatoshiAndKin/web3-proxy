@@ -295,6 +295,9 @@ pub struct Web3RpcConfig {
     /// Permit JSON-RPC request arrays on WebSocket-only backend query streams.
     #[serde(default)]
     pub ws_native_batches: bool,
+    /// Track requests from client batch envelopes in a separate Peak EWMA.
+    #[serde(default)]
+    pub split_batch_peak_ewma: bool,
     /// Restrict IPC to the modules available on the backend's public RPC endpoint.
     pub ipc_allowed_modules: Option<Vec<String>>,
     /// Maximum concurrent backend slots. A native IPC batch uses one slot per call.
