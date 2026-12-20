@@ -331,10 +331,11 @@ impl RankedRpcs {
             }
             SortMethod::Sort => {
                 // we sort so that the best nodes are always preferred. we will compare weights during `RpcsForRequest::to_stream`
-                inner_for_request
-                    .sort_by_cached_key(|x| x.sort_for_load_balancing_on(max_block_needed, now));
-                outer_for_request
-                    .sort_by_cached_key(|x| x.sort_for_load_balancing_on(max_block_needed, now));
+                let sort_key = |rpc: &Arc<Web3Rpc>| {
+                    rpc.sort_for_load_balancing_on(max_block_needed, now, web3_request.batch_item)
+                };
+                inner_for_request.sort_by_cached_key(sort_key);
+                outer_for_request.sort_by_cached_key(sort_key);
             }
         }
 

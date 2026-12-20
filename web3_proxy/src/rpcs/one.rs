@@ -208,6 +208,8 @@ pub struct Web3Rpc {
     /// Track peak request latency
     /// peak_latency is only inside an Option so that the "Default" derive works. it will always be set.
     pub(super) peak_latency: Option<PeakEwmaLatency>,
+    /// Separate estimator for client batch items when configured.
+    pub(super) batch_peak_latency: Option<PeakEwmaLatency>,
     /// Automatically set priority based on request latency and active requests
     pub(super) tier: AtomicU32,
     /// Track total requests served.
@@ -342,17 +344,10 @@ impl Web3Rpc {
         }
         let (head_block, _) = watch::channel(None);
 
-        // Spawn the task for calculting average peak latency
-        // TODO Should these defaults be in config
-        let peak_latency = PeakEwmaLatency::spawn(
-            // Decay over 15s
-            Duration::from_secs(15),
-            // Peak requests so far around 5k, we will use an order of magnitude
-            // more to be safe. Should only use about 50mb RAM
-            50_000,
-            // Start latency at 1 second
-            Duration::from_secs(1),
-        );
+        let spawn_peak_latency =
+            || PeakEwmaLatency::spawn(Duration::from_secs(15), 50_000, Duration::from_secs(1));
+        let peak_latency = spawn_peak_latency();
+        let batch_peak_latency = config.split_batch_peak_ewma.then(spawn_peak_latency);
 
         let median_request_latency = RollingQuantileLatency::spawn_median(1_000).await;
 
@@ -410,6 +405,7 @@ impl Web3Rpc {
             max_head_block_age,
             name,
             peak_latency: Some(peak_latency),
+            batch_peak_latency,
             request_permits: RequestPermits::new(
                 config.max_concurrent_requests,
                 config.max_backend_batch_items,
@@ -491,17 +487,10 @@ impl Web3Rpc {
         &self,
         max_block: Option<U64>,
         start_instant: Instant,
+        batch_item: bool,
     ) -> ((Instant, bool, Reverse<U64>, u32), Duration) {
         let sort_on = self.sort_on(max_block, start_instant);
-
-        // // TODO: once we do power-of-2 choices, use median_latency here instead of weighted_latency. though its already part of tiers so maybe its fine
-        // let median_latency = self
-        //     .median_latency
-        //     .as_ref()
-        //     .map(|x| x.seconds())
-        //     .unwrap_or_default();
-
-        let weighted_latency = self.weighted_peak_latency();
+        let weighted_latency = self.weighted_peak_latency_for(batch_item);
 
         let x = (sort_on, weighted_latency);
 
@@ -528,8 +517,22 @@ impl Web3Rpc {
         (sort_on, r)
     }
 
+    pub(super) fn peak_latency_for(&self, batch_item: bool) -> Option<&PeakEwmaLatency> {
+        if batch_item {
+            self.batch_peak_latency
+                .as_ref()
+                .or(self.peak_latency.as_ref())
+        } else {
+            self.peak_latency.as_ref()
+        }
+    }
+
     pub fn weighted_peak_latency(&self) -> Duration {
-        let peak_latency = if let Some(peak_latency) = self.peak_latency.as_ref() {
+        self.weighted_peak_latency_for(false)
+    }
+
+    fn weighted_peak_latency_for(&self, batch_item: bool) -> Duration {
+        let peak_latency = if let Some(peak_latency) = self.peak_latency_for(batch_item) {
             peak_latency.latency()
         } else {
             Duration::from_secs(1)
@@ -2008,6 +2011,14 @@ impl Serialize for Web3Rpc {
                 self.median_latency.as_ref().map(|x| x.queue_stats()),
             ),
         )?;
+
+        if let Some(batch_peak_latency) = &self.batch_peak_latency {
+            let peak_ms = batch_peak_latency.latency().as_secs_f32() * 1000.0;
+            let weighted_ms = self.weighted_peak_latency_for(true).as_secs_f32() * 1000.0;
+            state.serialize_field("batch_peak_latency_ms", &peak_ms)?;
+            state.serialize_field("batch_weighted_latency_ms", &weighted_ms)?;
+            state.serialize_field("batch_latency_queue", &batch_peak_latency.queue_stats())?;
+        }
 
         state.serialize_field("tier", &self.tier)?;
 

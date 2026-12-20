@@ -461,11 +461,10 @@ impl App {
                 let request_id = request_id.clone();
                 async move {
                     let id = request.id.clone();
-                    let result = ValidatedRequest::new_with_app_at(
+                    let result = ValidatedRequest::new_batch_item(
                         self,
                         proxy_mode,
-                        None,
-                        request.into(),
+                        request,
                         Some(head),
                         request_id,
                         started_at,

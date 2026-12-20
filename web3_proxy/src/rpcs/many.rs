@@ -869,7 +869,7 @@ mod tests {
         let now = Instant::now();
 
         // TODO: also test with max_block = 0 and 1
-        rpcs.sort_by_cached_key(|x| x.sort_for_load_balancing_on(Some(U64::from(2u8)), now));
+        rpcs.sort_by_cached_key(|x| x.sort_for_load_balancing_on(Some(U64::from(2u8)), now, false));
 
         let names_in_sort_order: Vec<_> = rpcs.iter().map(|x| x.name.as_str()).collect();
 
