@@ -16,5 +16,5 @@
 - [ ] config for setting the default to /fastest /one /quorum /anythingelse
 - [ ] do we actually want parkinglot?
 - [ ] make sure we are using fast modes for hashbrown (hash algos have changed over the years)
-- [x] stream large validated successes to HTTP clients without encoding a second full body. keep error classification and retries before forwarding
+- [x] stream large finalized responses to HTTP clients in bounded chunks. classify errors and finish retries before forwarding
 - [ ] stream upstream HTTP, IPC, and WebSocket replies without buffering complete messages. preserve envelope validation and retry before committing client bytes

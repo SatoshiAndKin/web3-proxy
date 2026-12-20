@@ -7,7 +7,9 @@ use axum::response::{IntoResponse, Response};
 use bytes::{Bytes, BytesMut};
 use tokio::sync::{mpsc, Semaphore};
 
-use crate::jsonrpc::response::{encoded_size, Response as RpcResponse, SingleResponse};
+use crate::jsonrpc::response::{
+    encode_in_chunks, encoded_size, Response as RpcResponse, SingleResponse,
+};
 
 const CHUNK_BYTES: usize = 64 * 1024;
 const QUEUED_CHUNKS: usize = 2;
@@ -27,20 +29,13 @@ fn encode_response(
     enabled: bool,
     encoders: &'static Semaphore,
 ) -> Response {
+    if !enabled {
+        return (status, response).into_response();
+    }
+    // The App has completed error classification and retry before this point.
     let size = match &response {
-        RpcResponse::Single(SingleResponse::Parsed(parsed))
-            if enabled && status == StatusCode::OK && parsed.result().is_some() =>
-        {
-            encoded_size(parsed)
-        }
-        RpcResponse::Batch(parsed)
-            if enabled
-                && status == StatusCode::OK
-                && parsed.iter().all(|reply| reply.result().is_some()) =>
-        {
-            encoded_size(parsed)
-        }
-        _ => return (status, response).into_response(),
+        RpcResponse::Single(SingleResponse::Parsed(parsed)) => encoded_size(parsed),
+        RpcResponse::Batch(parsed) => encoded_size(parsed),
     };
     if size <= CHUNK_BYTES as u64 {
         return (status, response).into_response();
@@ -56,12 +51,11 @@ fn encode_response(
             sender,
             chunk: BytesMut::with_capacity(CHUNK_BYTES),
         };
-        let output = sonic_rs::writer::BufferedWriter::new(&mut writer);
         match &response {
             RpcResponse::Single(SingleResponse::Parsed(parsed)) => {
-                sonic_rs::to_writer(output, parsed)
+                encode_in_chunks(&mut writer, parsed)
             }
-            RpcResponse::Batch(parsed) => sonic_rs::to_writer(output, parsed),
+            RpcResponse::Batch(parsed) => encode_in_chunks(&mut writer, parsed),
         }
         .map_err(io::Error::other)?;
         writer.flush()
@@ -190,22 +184,61 @@ mod tests {
         drop(slot);
     }
 
-    #[tokio::test]
-    async fn preserves_buffered_response_for_large_errors_and_when_disabled() {
-        let large_error: JsonRpcErrorData = sonic_rs::from_value(
-            &json!({"code": -32005, "message": "rate limit exceeded", "data": "x".repeat(CHUNK_BYTES)}),
-        )
-        .unwrap();
-        let error = ParsedResponse::from_error(large_error, to_lazyvalue(&1).unwrap());
+    fn large_error() -> ParsedResponse {
+        let text = format!(
+            "{}🧪\u{001e}\n\"{}",
+            "x".repeat(8191),
+            "y".repeat(CHUNK_BYTES)
+        );
+        let data = JsonRpcErrorData {
+            code: 3,
+            message: text.clone().into(),
+            data: Some(json!({text.as_str(): [text.as_str()]})),
+        };
+        ParsedResponse::from_error(data, to_lazyvalue(&1).unwrap())
+    }
 
-        for (answer, enabled) in [(error, true), (large_result(), false)] {
-            let expected = sonic_rs::to_vec(&answer).unwrap();
-            let response = into_http_response(StatusCode::OK, answer.into(), enabled);
-            assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
-            let bytes = to_bytes(response.into_body(), expected.len())
-                .await
-                .unwrap();
-            assert_eq!(bytes.as_ref(), expected);
+    #[tokio::test]
+    async fn streams_terminal_errors_and_mixed_batches_with_exact_wire_bytes() {
+        let error = large_error();
+        let expected = sonic_rs::to_vec(&error).unwrap();
+        let response = into_http_response(StatusCode::BAD_GATEWAY, error.into(), true);
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            expected.len().to_string()
+        );
+        let mut chunks = response.into_body().into_data_stream();
+        let mut actual = Vec::new();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.unwrap();
+            assert!(chunk.len() <= CHUNK_BYTES);
+            actual.extend_from_slice(&chunk);
         }
+        assert_eq!(actual, expected);
+
+        let mixed = vec![large_error(), large_result()];
+        let expected = sonic_rs::to_vec(&mixed).unwrap();
+        let response = into_http_response(StatusCode::OK, RpcResponse::Batch(mixed), true);
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            expected.len().to_string()
+        );
+        let actual = to_bytes(response.into_body(), expected.len())
+            .await
+            .unwrap();
+        assert_eq!(actual.as_ref(), expected);
+    }
+
+    #[tokio::test]
+    async fn preserves_buffered_response_when_disabled() {
+        let answer = large_result();
+        let expected = sonic_rs::to_vec(&answer).unwrap();
+        let response = into_http_response(StatusCode::OK, answer.into(), false);
+        assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
+        let actual = to_bytes(response.into_body(), expected.len())
+            .await
+            .unwrap();
+        assert_eq!(actual.as_ref(), expected);
     }
 }

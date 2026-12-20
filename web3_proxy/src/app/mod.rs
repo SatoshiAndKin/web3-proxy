@@ -845,7 +845,7 @@ impl App {
             }
         };
 
-        if self.config.stream_large_http_responses && !response.is_jsonrpc_err() {
+        if self.config.stream_large_http_responses {
             let jsonrpc::SingleResponse::Parsed(parsed) = &response;
             web3_request.set_response(jsonrpc::response::encoded_size(parsed));
         } else {

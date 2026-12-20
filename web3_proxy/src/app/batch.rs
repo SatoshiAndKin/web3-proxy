@@ -43,7 +43,7 @@ impl BatchCall {
             state.user_error_response =
                 !state.error_response && matches!(response.payload, ResponsePayload::Error { .. });
         }
-        let response_bytes = if self.count_response_bytes && response.result().is_some() {
+        let response_bytes = if self.count_response_bytes {
             crate::jsonrpc::response::encoded_size(&response)
         } else {
             sonic_rs::to_string(&response)

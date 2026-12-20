@@ -119,7 +119,7 @@ pub struct AppConfig {
     /// Its directory and socket path are owned by this proxy.
     pub frontend_unix_socket: Option<PathBuf>,
 
-    /// Stream large, validated success responses to HTTP clients.
+    /// Stream large, finalized JSON-RPC responses to HTTP clients.
     #[serde(default)]
     pub stream_large_http_responses: bool,
 

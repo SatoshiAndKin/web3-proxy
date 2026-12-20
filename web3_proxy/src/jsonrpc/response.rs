@@ -6,6 +6,7 @@ use serde::{de, Deserialize, Serialize};
 use sonic_rs::{JsonValueTrait, OwnedLazyValue, Value};
 use std::borrow::Cow;
 use std::fmt;
+use std::io::{self, Write};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -19,8 +20,6 @@ where
 
 /// Count the exact wire bytes without building another copy of a response.
 pub(crate) fn encoded_size(value: &impl Serialize) -> u64 {
-    use std::io::{self, Write};
-
     #[derive(Default)]
     struct Counter(u64);
 
@@ -36,9 +35,56 @@ pub(crate) fn encoded_size(value: &impl Serialize) -> u64 {
     }
 
     let mut counter = Counter::default();
-    sonic_rs::to_writer(sonic_rs::writer::BufferedWriter::new(&mut counter), value)
-        .expect("JSON response values must serialize");
+    encode_in_chunks(&mut counter, value).expect("JSON response values must serialize");
     counter.0
+}
+
+/// Write compact JSON with bounded string-escaping scratch space.
+pub(crate) fn encode_in_chunks(
+    output: impl Write,
+    value: &impl Serialize,
+) -> Result<(), sonic_rs::Error> {
+    let writer = sonic_rs::writer::BufferedWriter::new(output);
+    value.serialize(&mut sonic_rs::Serializer::with_formatter(
+        writer,
+        ChunkedStrings,
+    ))
+}
+
+#[derive(Clone)]
+struct ChunkedStrings;
+
+impl sonic_rs::format::Formatter for ChunkedStrings {
+    fn write_string_fast<W>(
+        &mut self,
+        writer: &mut W,
+        mut value: &str,
+        need_quote: bool,
+    ) -> io::Result<()>
+    where
+        W: ?Sized + sonic_rs::writer::WriteExt,
+    {
+        // Sonic reserves six bytes per input byte, plus fixed SIMD padding.
+        // Use its normal escaping on UTF-8 slices to bound that reservation.
+        const STRING_CHUNK_BYTES: usize = 8 * 1024;
+        let mut compact = sonic_rs::format::CompactFormatter;
+        if value.len() <= STRING_CHUNK_BYTES {
+            return compact.write_string_fast(writer, value, need_quote);
+        }
+
+        if need_quote {
+            self.begin_string(writer)?;
+        }
+        while !value.is_empty() {
+            let end = value.floor_char_boundary(value.len().min(STRING_CHUNK_BYTES));
+            compact.write_string_fast(writer, &value[..end], false)?;
+            value = &value[end..];
+        }
+        if need_quote {
+            self.end_string(writer)?;
+        }
+        Ok(())
+    }
 }
 
 /// A JSON-RPC result or error without a request ID.
