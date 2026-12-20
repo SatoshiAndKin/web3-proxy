@@ -57,7 +57,21 @@ fn serve() {
                 .with_writer(std::io::sink)
                 .with_filter(filter()),
         )
-        .with(production_layers.then(|| sentry_tracing::layer().with_filter(filter())))
+        .with(production_layers.then(|| {
+            use tracing::Level;
+            use tracing_subscriber::filter::{filter_fn, FilterExt, LevelFilter};
+
+            sentry_tracing::SpanLayer::new()
+                .with_filter(filter().and(LevelFilter::INFO))
+                .and_then(
+                    sentry_tracing::ErrorLayer::new().with_filter(filter().and(LevelFilter::ERROR)),
+                )
+                .and_then(
+                    sentry_tracing::BreadcrumbLayer::new().with_filter(filter().and(filter_fn(
+                        |metadata| matches!(*metadata.level(), Level::WARN | Level::INFO),
+                    ))),
+                )
+        }))
         .try_init()
         .unwrap();
     let workers = std::env::var("W3P_BENCH_WORKERS")
@@ -100,7 +114,7 @@ fn serve() {
             }
             let app = nodes[0].app.clone();
             let rpcs: Vec<_> = nodes.iter().map(|node| node.rpc.clone()).collect();
-            *app.balanced_rpcs.by_name.write() = rpcs
+            *app.balanced_rpcs.by_name.write().unwrap() = rpcs
                 .iter()
                 .map(|rpc| (rpc.name.clone(), rpc.clone()))
                 .collect();

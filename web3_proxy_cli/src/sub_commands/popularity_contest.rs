@@ -28,6 +28,7 @@ struct BackendRpcData<'a> {
     peak_latency_ms: f64,
     tier: u64,
     total_requests: u64,
+    requests_by_block: Option<&'a Object>,
     weighted_latency_ms: f64,
 }
 
@@ -126,6 +127,7 @@ impl PopularityContestSubCommand {
                 peak_latency_ms,
                 tier,
                 total_requests,
+                requests_by_block: conn.get(&"requests_by_block").and_then(Value::as_object),
                 weighted_latency_ms,
             };
 
@@ -142,6 +144,9 @@ impl PopularityContestSubCommand {
             "name",
             "request %",
             "requests",
+            "latest",
+            "historical",
+            "unknown",
             "active",
             "lag",
             "block_data_limit",
@@ -173,10 +178,20 @@ impl PopularityContestSubCommand {
 
             let lag = highest_block - rpc.head_block;
 
+            let request_count = |kind: &str| {
+                rpc.requests_by_block
+                    .and_then(|counts| counts.get(&kind))
+                    .and_then(|count| count.as_u64())
+                    .map_or_else(|| "—".to_owned(), |count| count.to_string())
+            };
+
             table.add_row(row![
                 rpc.name,
                 format!("{:.3}", request_pct),
                 rpc.total_requests,
+                request_count("latest"),
+                request_count("historical"),
+                request_count("unknown"),
                 rpc.active_requests,
                 lag,
                 block_data_limit,

@@ -164,6 +164,7 @@ impl Harness {
         balanced_rpcs
             .by_name
             .write()
+            .unwrap()
             .insert(rpc.name.clone(), rpc.clone());
         balanced_rpcs
             .watch_ranked_rpcs
@@ -800,6 +801,10 @@ impl Drop for WebSocketHarness {
 
 impl WebSocketHarness {
     pub(super) async fn new(concurrency: usize) -> Self {
+        Self::configured(concurrency, false).await
+    }
+
+    async fn configured(concurrency: usize, native_batches: bool) -> Self {
         let (sender, incoming) = mpsc::unbounded_channel();
         let shutdown = CancellationToken::new();
         let tasks = TaskTracker::new();
@@ -822,13 +827,16 @@ impl WebSocketHarness {
             tasks.close();
             tasks.wait().await;
         });
-        let provider =
-            super::provider::connect_query_ws_pool(format!("ws://{address}").parse().unwrap())
-                .await
-                .unwrap();
+        let provider = super::provider::connect_query_ws_pool(
+            format!("ws://{address}").parse().unwrap(),
+            native_batches,
+        )
+        .await
+        .unwrap();
         let (hard_limit_until, _) = watch::channel(Instant::now());
         let rpc = Arc::new(Web3Rpc {
             name: "ws-only".into(),
+            ws_native_batches: native_batches,
             healthy: AtomicBool::new(true),
             ws_provider: ArcSwapOption::from(Some(provider.subscription())),
             ws_query_pool: ArcSwapOption::from(Some(Arc::new(provider))),
@@ -883,7 +891,7 @@ async fn batch_ws_only_backend_uses_individual_forwarding() {
     super::test_support::with_cleanup(async {
         let mut h = Harness::new(4, 64).await;
         let mut ws = WebSocketHarness::new(2).await;
-        h.app.balanced_rpcs.by_name.write().clear();
+        h.app.balanced_rpcs.by_name.write().unwrap().clear();
         add_backend(&h.app, vec![ws.rpc.clone()]);
         let task = h.start(4);
         for _ in 0..4 {
@@ -894,6 +902,41 @@ async fn batch_ws_only_backend_uses_individual_forwarding() {
         ws.completed(4);
         h.quiet().await;
         h.idle();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn websocket_native_batches_share_logical_permits_and_restore_client_order() {
+    super::test_support::with_cleanup(async {
+        let h = Harness::new(8, 8).await;
+        let mut ws = WebSocketHarness::configured(2, true).await;
+        add_backend(&h.app, vec![ws.rpc.clone()]);
+        let task = h.start(4);
+
+        for expected_calls in [0..2, 2..4] {
+            let packet = timeout(Duration::from_secs(2), ws.incoming.recv())
+                .await
+                .expect("native WebSocket packet must start")
+                .unwrap();
+            let data = packet_params(&packet)
+                .into_iter()
+                .map(|params| params[0]["data"].clone())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                data,
+                expected_calls
+                    .map(|index| json!(format!("0x{index:04x}")))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(ws.rpc.active_requests.load(Ordering::SeqCst), 2);
+            ws.quiet().await;
+            packet.succeed();
+        }
+
+        assert_answers(task.await.unwrap(), 4);
+        assert_eq!(ws.rpc.backend_batch_requests.load(Ordering::Relaxed), 2);
+        assert_eq!(ws.rpc.active_requests.load(Ordering::SeqCst), 0);
     })
     .await;
 }
@@ -1264,6 +1307,7 @@ async fn batch_failure_uses_another_backend_without_changing_the_selected_block(
             .balanced_rpcs
             .by_name
             .write()
+            .unwrap()
             .insert(second.rpc.name.clone(), second.rpc.clone());
         first
             .app
@@ -1468,6 +1512,7 @@ fn add_backend(app: &Arc<App>, rpcs: Vec<Arc<Web3Rpc>>) {
         app.balanced_rpcs
             .by_name
             .write()
+            .unwrap()
             .insert(rpc.name.clone(), rpc.clone());
     }
     let votes = hashbrown::HashMap::from([(head.clone(), (rpcs.iter().collect(), 2))]);

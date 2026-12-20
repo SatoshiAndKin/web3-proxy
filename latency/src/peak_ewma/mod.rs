@@ -1,6 +1,6 @@
 mod rtt_estimate;
 
-use self::rtt_estimate::AtomicRttEstimate;
+use self::rtt_estimate::{AtomicRttEstimate, RttEstimate};
 use crate::queue::{LatencyQueueStats, QueueMetrics, Sample};
 use crate::util::nanos::nanos;
 use std::sync::Arc;
@@ -8,6 +8,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant};
 use tracing::{enabled, error, trace, Level};
+
+const RECEIVE_BATCH: usize = 128;
+const REPORTS_PER_TURN: usize = 1_024;
 
 /// Latency calculation using Peak EWMA algorithm
 ///
@@ -18,7 +21,7 @@ pub struct PeakEwmaLatency {
     /// Join handle for the latency calculation task
     pub join_handle: JoinHandle<()>,
     /// Send to update with each request duration
-    request_tx: mpsc::Sender<Sample<Duration>>,
+    request_tx: mpsc::Sender<Sample<Observation>>,
     queue: QueueMetrics,
     /// Latency average and last update time
     rtt_estimate: Arc<AtomicRttEstimate>,
@@ -37,13 +40,14 @@ impl PeakEwmaLatency {
         debug_assert!(decay_ns > 0.0, "decay_ns must be positive");
 
         let (request_tx, request_rx) = mpsc::channel(buf_size);
-        let rtt_estimate = Arc::new(AtomicRttEstimate::new(start_latency));
+        let estimate = RttEstimate::new(start_latency);
+        let rtt_estimate = Arc::new(AtomicRttEstimate::new(&estimate));
         let queue = QueueMetrics::new();
         let task = PeakEwmaLatencyTask {
             queue_id: queue.id,
             request_rx,
             rtt_estimate: rtt_estimate.clone(),
-            update_at: Instant::now(),
+            estimate,
             decay_ns,
         };
         let join_handle = tokio::spawn(task.run());
@@ -81,31 +85,48 @@ impl PeakEwmaLatency {
         self.queue.snapshot(&self.request_tx)
     }
 
-    /// Report latency from a single request from the owning backend.
+    /// Report a backend exchange observed now.
     pub fn report(&self, duration: Duration) {
-        match self.request_tx.try_send(self.queue.sample(duration)) {
-            Ok(()) => {}
-            Err(err) => {
-                self.queue.dropped(&err);
-                // We don't want to block if the channel is full, just
-                // report the error
-                error!("Latency report channel full. {}", err);
-                // TODO: could we spawn a new tokio task to report tthis later?
-            }
-        };
+        self.report_at(duration, Instant::now());
     }
+
+    /// Report a backend exchange using its completion time for decay.
+    pub fn report_at(&self, duration: Duration, completed_at: Instant) {
+        let observation = Observation {
+            duration,
+            completed_at,
+        };
+        if let Err(error) = self.request_tx.try_send(self.queue.sample(observation)) {
+            let dropped_reports = self.queue.dropped(&error);
+            // Keep exact counters, but emit only logarithmically many events
+            // when producers outrun the consumer.
+            if dropped_reports.is_power_of_two() {
+                error!(
+                    queue_id = self.queue.id,
+                    dropped_reports,
+                    reason = %error,
+                    "Latency report dropped"
+                );
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Observation {
+    duration: Duration,
+    completed_at: Instant,
 }
 
 /// Task to be spawned per-Web3Rpc for calculating the peak request latency
 #[derive(Debug)]
 struct PeakEwmaLatencyTask {
     /// Receive new request timings for update
-    request_rx: mpsc::Receiver<Sample<Duration>>,
+    request_rx: mpsc::Receiver<Sample<Observation>>,
     queue_id: u64,
     /// Current estimate and update time
     rtt_estimate: Arc<AtomicRttEstimate>,
-    /// Last update time, used for decay calculation
-    update_at: Instant,
+    estimate: RttEstimate,
     /// Decay time
     decay_ns: f64,
 }
@@ -113,32 +134,107 @@ struct PeakEwmaLatencyTask {
 impl PeakEwmaLatencyTask {
     /// Run the loop for updating latency
     async fn run(mut self) {
-        while let Some(rtt) = self.request_rx.recv().await {
-            rtt.received(self.queue_id, "peak_ewma", self.request_rx.len());
-            self.update(rtt.value);
+        let mut reports = Vec::with_capacity(RECEIVE_BATCH);
+        let mut processed = 0;
+        loop {
+            let count = self.request_rx.recv_many(&mut reports, RECEIVE_BATCH).await;
+            if count == 0 {
+                break;
+            }
+            for (index, rtt) in reports.drain(..).enumerate() {
+                rtt.received(
+                    self.queue_id,
+                    "peak_ewma",
+                    self.request_rx.len() + count - index - 1,
+                );
+                let observation = rtt.value;
+                self.estimate.update(
+                    nanos(observation.duration),
+                    self.decay_ns,
+                    observation.completed_at,
+                );
+            }
+            self.rtt_estimate.store(&self.estimate);
+            processed += count;
+            // Give other tasks a turn even if the receiver stays ready.
+            if processed >= REPORTS_PER_TURN {
+                processed = 0;
+                tokio::task::yield_now().await;
+            }
         }
         trace!("latency loop exited");
-    }
-
-    /// Update the estimate object atomically.
-    fn update(&self, rtt: Duration) {
-        let rtt = nanos(rtt);
-
-        let now = Instant::now();
-        assert!(
-            self.update_at <= now,
-            "update_at is {}ns in the future",
-            self.update_at.duration_since(now).as_nanos(),
-        );
-
-        self.rtt_estimate
-            .fetch_update(|mut rtt_estimate| rtt_estimate.update(rtt, self.decay_ns, now));
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
     use tokio::time::{self, Duration};
+    use tracing::{Event, Level, Subscriber};
+    use tracing_subscriber::{layer::Context, prelude::*, Layer};
+
+    struct CountErrors(Arc<AtomicUsize>);
+
+    impl<S: Subscriber> Layer<S> for CountErrors {
+        fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+            if *event.metadata().level() == Level::ERROR {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn full_queue_counts_all_drops_and_bounds_error_events() {
+        let estimate =
+            super::PeakEwmaLatency::spawn(Duration::from_secs(1), 1, Duration::from_millis(10));
+        let errors = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(CountErrors(errors.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            // Keep the receiver from running on the current-thread runtime.
+            estimate.report(Duration::from_millis(10));
+            for _ in 0..10_000 {
+                estimate.report(Duration::from_millis(10));
+            }
+        });
+
+        let queue = estimate.queue_stats();
+        assert_eq!(queue.used_capacity, 1);
+        assert_eq!(queue.dropped_full, 10_000);
+        assert_eq!(queue.dropped_closed, 0);
+        assert_eq!(errors.load(Ordering::Relaxed), 14);
+    }
+
+    #[tokio::test]
+    async fn a_sparse_report_updates_the_estimate() {
+        let estimate =
+            super::PeakEwmaLatency::spawn(Duration::from_secs(1), 1, Duration::from_millis(1));
+        estimate.report(Duration::from_millis(100));
+        time::timeout(Duration::from_secs(2), async {
+            while estimate.latency() < Duration::from_millis(50) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backlog_uses_completion_intervals_for_decay() {
+        let estimator =
+            super::PeakEwmaLatency::spawn(Duration::from_secs(1), 8, Duration::from_millis(10));
+        let start = time::Instant::now();
+        time::advance(Duration::from_secs(3)).await;
+
+        estimator.report_at(Duration::from_millis(100), start + Duration::from_secs(1));
+        estimator.report_at(Duration::from_millis(20), start + Duration::from_secs(2));
+        tokio::task::yield_now().await;
+
+        let latency = estimator.latency();
+        assert!(Duration::from_millis(18) < latency && latency < Duration::from_millis(19));
+    }
 
     /// The default RTT estimate decays, so that new nodes are considered if the
     /// default RTT is too high.

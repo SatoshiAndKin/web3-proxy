@@ -1,0 +1,5 @@
+self-hosted-runner:
+  labels:
+    - ski-kvm-public-pr
+    - ski-kvm-public-build
+    - ski-kvm-public-tests-high-mem

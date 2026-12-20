@@ -1,4 +1,4 @@
-FROM debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587 as rust_base
+FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc as rust_base
 
 WORKDIR /app
 # sccache cannot cache incrementals, but we use --mount=type=cache and import caches so it should be helpful
@@ -9,14 +9,20 @@ ENV PATH "/root/.foundry/bin:/root/.cargo/bin:${PATH}"
 ENV SHELL /bin/bash
 SHELL [ "/bin/bash", "-c" ]
 
+ARG DEBIAN_ARCHIVE_SNAPSHOT
+ARG DEBIAN_SECURITY_SNAPSHOT
+
 # install rustup dependencies
 # install clang for mold
 # also install web3-proxy system dependencies. most things are rust-only, but not everything
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    --mount=type=bind,source=docker/bookworm.sources,target=/tmp/bookworm.sources \
+    --mount=type=bind,source=docker/write-bookworm-sources,target=/tmp/write-bookworm-sources \
     set -eux -o pipefail; \
-    \
-    apt-get update; \
+    sh /tmp/write-bookworm-sources "$DEBIAN_ARCHIVE_SNAPSHOT" "$DEBIAN_SECURITY_SNAPSHOT" /tmp/bookworm.sources \
+        /etc/apt/sources.list.d/debian.sources; \
+    apt-get update --error-on=any; \
     apt-get install --no-install-recommends --yes \
     build-essential \
     ca-certificates \
@@ -189,7 +195,7 @@ COPY --link --from=build_tests /test_success /
 #
 # We do not need the Rust toolchain or any deps to run the binary!
 #
-FROM debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587 AS runtime
+FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS runtime
 
 # Create llama user to avoid running container with root
 RUN set -eux; \

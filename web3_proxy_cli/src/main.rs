@@ -1,13 +1,21 @@
+mod sentry_dns;
+
 use web3_proxy::prelude::*;
 
 use anyhow::Context;
 use argh::FromArgs;
-use sentry::types::Dsn;
+use sentry::transports::ReqwestHttpTransportOptions;
+use sentry::types::{Dsn, Scheme};
+use sentry::{ClientInitGuard, ClientOptions, Transport, TransportFactory, TransportOptions};
 use std::{
     borrow::Cow,
     fs,
     path::{absolute, PathBuf},
-    sync::atomic::{self, AtomicUsize},
+    sync::{
+        atomic::{self, AtomicUsize},
+        Arc,
+    },
+    time::Duration,
 };
 use tokio::runtime;
 use tracing::{info, warn};
@@ -34,9 +42,6 @@ const DEFAULT_LOG_DIRECTIVES: &[&str] = &[
     "web3_proxy::perf=off",
     "latency::perf=off",
 ];
-
-#[cfg(feature = "deadlock_detection")]
-use {parking_lot::deadlock, std::thread, tokio::time::Duration};
 
 #[derive(Debug, FromArgs)]
 /// Command line interface for admins to interact with web3_proxy
@@ -78,18 +83,70 @@ fn optional_sentry_layer<S>(enabled: bool, filter: EnvFilter) -> impl tracing_su
 where
     S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
 {
-    // An unfiltered None layer can keep tracing::enabled! true even when
-    // every output rejects the event. Filter the optional layer too.
-    // This client reports errors and breadcrumbs, not transactions. Filtering
-    // spans inside SentryLayer is too late: its enter/exit callbacks still run
-    // for spans that another layer accepts. Reject spans at the layer boundary
-    // so an HTTP request never clones a Sentry hub or locks its scope per poll.
-    let events = tracing_subscriber::filter::filter_fn(move |metadata| {
-        enabled && metadata.is_event() && *metadata.level() <= tracing::Level::INFO
+    // Filter disabled layers too, so they do not enable tracing callsites.
+    let errors = tracing_subscriber::filter::filter_fn(move |metadata| {
+        enabled && metadata.is_event() && *metadata.level() == tracing::Level::ERROR
+    });
+    let breadcrumbs = tracing_subscriber::filter::filter_fn(move |metadata| {
+        enabled
+            && metadata.is_event()
+            && matches!(
+                *metadata.level(),
+                tracing::Level::WARN | tracing::Level::INFO
+            )
     });
     enabled
-        .then(sentry_tracing::layer)
-        .with_filter(filter.and(events))
+        .then(sentry_tracing::ErrorLayer::new)
+        .with_filter(filter.clone().and(errors))
+        .and_then(
+            enabled
+                .then(sentry_tracing::BreadcrumbLayer::new)
+                .with_filter(filter.and(breadcrumbs)),
+        )
+}
+
+const SENTRY_UPLOAD_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct SentryTransport(reqwest::Client);
+
+impl TransportFactory for SentryTransport {
+    fn create_transport_with_options(&self, options: TransportOptions) -> Arc<dyn Transport> {
+        Arc::new(
+            ReqwestHttpTransportOptions::from(options)
+                .with_client(self.0.clone())
+                .build(),
+        )
+    }
+}
+
+fn initialize_sentry(configured_dsn: Option<Dsn>) -> Option<ClientInitGuard> {
+    let dsn = configured_dsn.or_else(|| std::env::var("SENTRY_DSN").ok()?.parse().ok())?;
+    if dsn.scheme() != Scheme::Https {
+        eprintln!("Sentry reporting disabled: the DSN must use HTTPS");
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .dns_resolver(Arc::new(sentry_dns::SentryDns::default()))
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .tls_danger_accept_invalid_certs(false)
+        .timeout(SENTRY_UPLOAD_TIMEOUT)
+        .build()
+        .ok()?;
+    let release = option_env!("WEB3_PROXY_BUILD_REVISION")
+        .filter(|revision| !revision.is_empty())
+        .map(|revision| Cow::Owned(format!("web3-proxy@{revision}")))
+        .or_else(|| sentry::release_name!());
+    Some(sentry::init(
+        ClientOptions::from(dsn)
+            .maybe_release(release)
+            .environment(
+                std::env::var("SENTRY_ENV")
+                    .map(Cow::from)
+                    .unwrap_or("production".into()),
+            )
+            .transport(SentryTransport(client)),
+    ))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -97,30 +154,6 @@ fn main() -> anyhow::Result<()> {
 
     // this probably won't matter for us in docker, but better safe than sorry
     fdlimit::raise_fd_limit()?;
-
-    #[cfg(feature = "deadlock_detection")]
-    {
-        // spawn a thread for deadlock detection
-        thread::spawn(move || loop {
-            thread::sleep(Duration::from_secs(10));
-            let deadlocks = deadlock::check_deadlock();
-            if deadlocks.is_empty() {
-                continue;
-            }
-
-            let mut msg = format!("{} deadlocks detected\n", deadlocks.len());
-
-            for (i, threads) in deadlocks.iter().enumerate() {
-                msg += &format!("Deadlock #{}", i);
-                for t in threads {
-                    msg += &format!("Thread Id {:#?}\n", t.thread_id());
-                    msg += &format!("{:#?}\n", t.backtrace());
-                }
-            }
-
-            panic!("{:#}", msg);
-        });
-    }
 
     // if RUST_LOG isn't set, configure a default
     let mut rust_log = match std::env::var("RUST_LOG") {
@@ -196,22 +229,10 @@ fn main() -> anyhow::Result<()> {
         (None, None)
     };
 
-    // TODO: put sentry behind a feature
-    let sentry_env = std::env::var("SENTRY_ENV")
-        .map(Cow::from)
-        .unwrap_or("production".into());
-
-    // set up sentry connection
-    // this guard does nothing is sentry_url is None
-    let mut sentry_options = sentry::ClientOptions::new()
-        .maybe_release(sentry::release_name!())
-        .environment(sentry_env)
-        // TODO: make sample_rate configurable!
-        .sample_rate(1.0)
-        // TODO: make traces_sample_rate configurable! (its not yet available for our rust project)
-        .traces_sample_rate(0.0);
-    sentry_options.dsn = cli_config.sentry_url.clone();
-    let _sentry_guard = sentry::init(sentry_options);
+    let _sentry_guard = initialize_sentry(cli_config.sentry_url.clone());
+    let sentry_enabled = _sentry_guard
+        .as_ref()
+        .is_some_and(ClientInitGuard::is_enabled);
 
     sentry::configure_scope(|scope| {
         let chain_id = top_config.as_ref().map(|x| x.app.chain_id).unwrap_or(0);
@@ -230,7 +251,7 @@ fn main() -> anyhow::Result<()> {
     let env_filter = EnvFilter::builder().parse(rust_log)?;
     // A disabled client cannot collect events. Avoid the layer's per-span hub
     // and scope locks when Sentry is not configured.
-    let sentry_layer = optional_sentry_layer(_sentry_guard.is_enabled(), env_filter);
+    let sentry_layer = optional_sentry_layer(sentry_enabled, env_filter);
 
     // build a `Subscriber` by combining layers
     let tracing_registry = tracing_subscriber::registry()
@@ -248,10 +269,7 @@ fn main() -> anyhow::Result<()> {
 
     tracing_registry.init();
 
-    info!(
-        sentry_enabled = _sentry_guard.is_enabled(),
-        "Sentry error reporting configured"
-    );
+    info!(sentry_enabled, "Sentry error reporting configured");
     info!(%APP_USER_AGENT);
 
     // set up tokio's async runtime
@@ -305,8 +323,8 @@ fn main() -> anyhow::Result<()> {
                 command.main(top_config, top_config_path).await
             }
             SubCommand::Sentryd(command) => {
-                if cli_config.sentry_url.is_none() {
-                    warn!("sentry_url is not set; logs will only appear in this console");
+                if !sentry_enabled {
+                    warn!("Sentry is disabled; logs will only appear in this console");
                 }
                 command.main().await
             }

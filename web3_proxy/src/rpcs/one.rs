@@ -19,7 +19,7 @@ use crate::jsonrpc::{self, JsonRpcParams, JsonRpcResultData};
 use crate::rpcs::request::RequestErrorHandler;
 use alloy::primitives::{Address, Bytes, TxHash, B256, U256, U64};
 use alloy::providers::Provider;
-use alloy::rpc::types::Block;
+use alloy::rpc::types::{Block, EIP1186AccountProofResponse};
 use anyhow::{anyhow, Context};
 use arc_swap::ArcSwapOption;
 use deduped_broadcast::DedupedBroadcaster;
@@ -29,7 +29,6 @@ use hashbrown::HashMap;
 use latency::{EwmaLatency, PeakEwmaLatency, RollingQuantileLatency};
 use nanorand::tls::TlsWyRand;
 use nanorand::Rng;
-use parking_lot::RwLock;
 use serde::ser::{SerializeStruct, Serializer};
 use serde::Serialize;
 use sonic_rs::{json, OwnedLazyValue};
@@ -39,12 +38,46 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{self, AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
-use std::{cmp::Ordering, sync::Arc};
+use std::{
+    cmp::Ordering,
+    sync::{Arc, Mutex, RwLock},
+};
 use tokio::select;
 use tokio::sync::{watch, AcquireError, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio::time::{interval, sleep, sleep_until, Duration, Instant, MissedTickBehavior};
 use tracing::{debug, error, info, trace, warn, Level};
 use url::Url;
+
+const HEALTH_REPORT_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub(super) enum ProofHistory {
+    #[default]
+    Unchecked,
+    Unsupported,
+    Depth(u64),
+}
+
+#[derive(Debug, Default, Serialize)]
+pub(super) struct RequestsByBlock<T> {
+    pub latest: T,
+    pub historical: T,
+    pub unknown: T,
+}
+
+impl RequestsByBlock<AtomicUsize> {
+    pub(super) fn add(&self, counts: RequestsByBlock<usize>) {
+        for (counter, count) in [
+            (&self.latest, counts.latest),
+            (&self.historical, counts.historical),
+            (&self.unknown, counts.unknown),
+        ] {
+            if count != 0 {
+                counter.fetch_add(count, atomic::Ordering::Relaxed);
+            }
+        }
+    }
+}
 
 pub(super) struct RequestPermits {
     semaphore: Arc<Semaphore>,
@@ -137,6 +170,7 @@ pub struct Web3Rpc {
     pub(super) ipc_path: Option<PathBuf>,
     pub(super) ipc_query_connections: usize,
     pub(super) ipc_native_batches: bool,
+    pub(super) ws_native_batches: bool,
     pub(super) ipc_allowed_modules: Option<Vec<String>>,
     pub(super) ipc_provider: ArcSwapOption<PubSubProviderPool>,
     /// keep track of hard limits
@@ -159,6 +193,7 @@ pub struct Web3Rpc {
     pub(super) log_data_limit: AtomicU64,
     /// Whether this backend accepts `eth_simulateV1` requests.
     pub(super) supports_simulate: AtomicBool,
+    pub(super) proof_history: RwLock<ProofHistory>,
     /// Per-method startup probes; an absent entry has not been checked yet.
     pub(super) trace_method_support: RwLock<HashMap<&'static str, bool>>,
     /// head_block is only inside an Option so that the "Default" derive works. it will always be set.
@@ -168,6 +203,8 @@ pub struct Web3Rpc {
     pub(super) head_delay: RwLock<EwmaLatency>,
     /// false if a health check has failed
     pub(super) healthy: AtomicBool,
+    // Keep outage reporting bounded across subscription reconnects.
+    pub(super) health_reported_at: Mutex<Option<Instant>>,
     /// Track peak request latency
     /// peak_latency is only inside an Option so that the "Default" derive works. it will always be set.
     pub(super) peak_latency: Option<PeakEwmaLatency>,
@@ -175,6 +212,7 @@ pub struct Web3Rpc {
     pub(super) tier: AtomicU32,
     /// Track total requests served.
     pub(super) total_requests: AtomicUsize,
+    pub(super) requests_by_block: RequestsByBlock<AtomicUsize>,
     /// Track JSON-RPC batch packets forwarded to this backend.
     pub(super) backend_batch_requests: AtomicUsize,
     /// If the head block is too old, it is ignored.
@@ -204,6 +242,35 @@ pub(super) const TRACE_METHODS: [&str; 9] = [
 ];
 
 impl Web3Rpc {
+    fn observe_health_check(&self, result: Web3ProxyResult<()>, now: Instant) -> bool {
+        let mut last_report = self
+            .health_reported_at
+            .lock()
+            .expect("health report lock poisoned");
+        match result {
+            Err(err) => {
+                if last_report.is_none_or(|last| now.duration_since(last) >= HEALTH_REPORT_INTERVAL)
+                {
+                    *last_report = Some(now);
+                    if self.backup {
+                        warn!(?err, rpc = %self, "RPC backend health check failed");
+                    } else {
+                        error!(?err, rpc = %self, "RPC backend health check failed");
+                    }
+                } else {
+                    debug!(?err, rpc = %self, "RPC backend health check still failing");
+                }
+                false
+            }
+            Ok(()) => {
+                if last_report.take().is_some() {
+                    info!(rpc = %self, "RPC backend health check recovered");
+                }
+                true
+            }
+        }
+    }
+
     /// Connect to a web3 rpc
     // TODO: have this take a builder (which will have channels attached). or maybe just take the config and give the config public fields
     #[allow(clippy::too_many_arguments)]
@@ -248,7 +315,19 @@ impl Web3Rpc {
             && (config.ipc_path.is_none()
                 || config.max_backend_batch_items > DEFAULT_MAX_BACKEND_BATCH_ITEMS)
         {
-            return Err(anyhow!("ipc_native_batches requires IPC and at most {DEFAULT_MAX_BACKEND_BATCH_ITEMS} calls per packet"));
+            return Err(anyhow!(
+                "ipc_native_batches requires IPC and at most {DEFAULT_MAX_BACKEND_BATCH_ITEMS} calls per packet"
+            ));
+        }
+        if config.ws_native_batches
+            && (config.ws_url.is_none()
+                || config.ipc_path.is_some()
+                || config.http_url.is_some()
+                || config.max_backend_batch_items > DEFAULT_MAX_BACKEND_BATCH_ITEMS)
+        {
+            return Err(anyhow!(
+                "ws_native_batches requires WebSocket-only queries and at most {DEFAULT_MAX_BACKEND_BATCH_ITEMS} calls per packet"
+            ));
         }
         if !(1..=MAX_IPC_QUERY_CONNECTIONS).contains(&config.ipc_query_connections) {
             return Err(anyhow!(
@@ -326,6 +405,7 @@ impl Web3Rpc {
             ipc_path: config.ipc_path,
             ipc_query_connections: config.ipc_query_connections,
             ipc_native_batches: config.ipc_native_batches,
+            ws_native_batches: config.ws_native_batches,
             ipc_allowed_modules: config.ipc_allowed_modules,
             max_head_block_age,
             name,
@@ -681,8 +761,54 @@ impl Web3Rpc {
         // Publish a complete check. A transport failure must not publish a
         // partially checked set or turn an existing capability into a failure.
         info!(rpc = %self, ?support, "detected trace method support");
-        *self.trace_method_support.write() = support;
+        *self
+            .trace_method_support
+            .write()
+            .expect("RPC trace capability lock poisoned") = support;
         Ok(())
+    }
+
+    async fn probe_proof_history(self: &Arc<Self>) -> Web3ProxyResult<ProofHistory> {
+        let head: U64 = self
+            .internal_request(
+                "eth_blockNumber".into(),
+                &[(); 0],
+                Some(Level::TRACE.into()),
+                Some(Duration::from_secs(5)),
+            )
+            .await?;
+        let mut confirmed_depth = 0;
+        let head = head.to::<u64>();
+        for depth in [0, 1, 16, 32, 64, 128, 256, 512, 1024, 90_000, u64::MAX] {
+            let block = if depth == 0 {
+                json!("latest")
+            } else {
+                json!(U64::from(head.saturating_sub(depth)))
+            };
+            let proof: Web3ProxyResult<EIP1186AccountProofResponse> = self
+                .internal_request(
+                    "eth_getProof".into(),
+                    &json!([Address::ZERO, [], block]),
+                    Some(Level::TRACE.into()),
+                    Some(Duration::from_secs(5)),
+                )
+                .await;
+            match proof {
+                Ok(_) if depth > 0 && depth >= head => return Ok(ProofHistory::Depth(u64::MAX)),
+                Ok(_) => confirmed_depth = depth,
+                Err(Web3ProxyError::MethodNotFound(_)) => return Ok(ProofHistory::Unsupported),
+                Err(Web3ProxyError::ArchiveRequired { .. }) if depth > 0 => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(ProofHistory::Depth(confirmed_depth))
+    }
+
+    fn proof_history(&self) -> ProofHistory {
+        *self
+            .proof_history
+            .read()
+            .expect("RPC proof history lock poisoned")
     }
 
     /// TODO: this might be too simple. different nodes can prune differently. its possible we will have a block range
@@ -700,7 +826,15 @@ impl Web3Rpc {
 
     /// TODO: get rid of this now that consensus rpcs does it
     pub fn has_block_data(&self, needed_block_num: U64) -> bool {
-        self.has_data_with_limit(needed_block_num, self.block_data_limit())
+        let limit = self.block_data_limit();
+        // A finite window includes the head. Leave its oldest boundary out of
+        // scheduling; another head can still prune state after selection.
+        let safe_limit = if limit == U64::MAX {
+            limit
+        } else {
+            limit.saturating_sub(U64::from(1))
+        };
+        self.has_data_with_limit(needed_block_num, safe_limit)
     }
 
     pub fn has_log_data(&self, needed_block_num: U64) -> bool {
@@ -708,7 +842,15 @@ impl Web3Rpc {
     }
 
     pub fn has_data_for_request(&self, request: &ValidatedRequest, needed_block_num: U64) -> bool {
-        if request.requires_log_history() {
+        if request.inner.method() == "eth_getProof" {
+            match self.proof_history() {
+                ProofHistory::Depth(depth) => {
+                    self.has_data_with_limit(needed_block_num, U64::from(depth))
+                }
+                ProofHistory::Unsupported => false,
+                ProofHistory::Unchecked => self.has_block_data(needed_block_num),
+            }
+        } else if request.requires_log_history() {
             self.has_log_data(needed_block_num)
         } else {
             self.has_block_data(needed_block_num)
@@ -716,10 +858,14 @@ impl Web3Rpc {
     }
 
     pub(super) fn supports_request(&self, request: &ValidatedRequest) -> bool {
+        if request.inner.method() == "eth_getProof" {
+            return !matches!(self.proof_history(), ProofHistory::Unsupported);
+        }
         (!request.requires_simulate() || self.supports_simulate.load(atomic::Ordering::SeqCst))
             && self
                 .trace_method_support
                 .read()
+                .expect("RPC trace capability lock poisoned")
                 .get(request.inner.method())
                 .copied()
                 .unwrap_or(true)
@@ -782,12 +928,18 @@ impl Web3Rpc {
             Ok(client_version) => {
                 // this is a sync lock, but we only keep it open for a short time
                 // TODO: something more friendly to async that also works with serde's Serialize
-                let mut lock = self.client_version.write();
+                let mut lock = self
+                    .client_version
+                    .write()
+                    .expect("RPC client version lock poisoned");
 
                 *lock = Some(client_version);
             }
             Err(err) => {
-                let mut lock = self.client_version.write();
+                let mut lock = self
+                    .client_version
+                    .write()
+                    .expect("RPC client version lock poisoned");
 
                 *lock = Some(format!("error: {}", err));
 
@@ -836,6 +988,21 @@ impl Web3Rpc {
         self.check_log_data_limit()
             .await
             .context(format!("unable to check_log_data_limit of {}", self))?;
+
+        if self.head_observation_publisher.is_some() {
+            match self.probe_proof_history().await {
+                Ok(history) => {
+                    info!(rpc = %self, ?history, "detected eth_getProof history");
+                    *self
+                        .proof_history
+                        .write()
+                        .expect("RPC proof history lock poisoned") = history;
+                }
+                Err(error) => {
+                    warn!(rpc = %self, ?error, "unable to determine eth_getProof history")
+                }
+            }
+        }
 
         info!("successfully connected to {}", self);
 
@@ -1119,7 +1286,7 @@ impl Web3Rpc {
             // A WebSocket-only backend carries complete RPC replies as well as
             // heads. Head-only consumers retain the existing frame budget.
             if self.http_url.is_none() {
-                let pool = Arc::new(connect_query_ws_pool(url).await?);
+                let pool = Arc::new(connect_query_ws_pool(url, self.ws_native_batches).await?);
                 self.ws_provider.store(Some(pool.subscription()));
                 self.ws_query_pool.store(Some(pool));
             } else {
@@ -1156,6 +1323,13 @@ impl Web3Rpc {
             let health_sleep_seconds = 10;
             let block_data_limit_refresh_interval = Duration::from_secs(60);
 
+            let initial_check = self.observe_health_check(
+                self.check_health(false, error_handler).await,
+                Instant::now(),
+            );
+            self.healthy
+                .store(self.health_status(initial_check), atomic::Ordering::SeqCst);
+
             // health check loop
             let f = async move {
                 // // TODO: benchmark this and lock contention
@@ -1179,21 +1353,10 @@ impl Web3Rpc {
                     let detailed_healthcheck = false;
 
                     // TODO: if this fails too many times, reset the connection
-                    let provider_health_check_passed =
-                        match rpc.check_health(detailed_healthcheck, error_handler).await {
-                            Err(err) => {
-                                // TODO: different level depending on the error handler
-                                // TODO: if rate limit error, set "retry_at"
-                                if rpc.backup {
-                                    warn!(?err, "health check on {} failed", rpc);
-                                } else {
-                                    error!(?err, "health check on {} failed", rpc);
-                                }
-
-                                false
-                            }
-                            Ok(()) => true,
-                        };
+                    let provider_health_check_passed = rpc.observe_health_check(
+                        rpc.check_health(detailed_healthcheck, error_handler).await,
+                        Instant::now(),
+                    );
 
                     if rpc.automatic_block_limit
                         && rpc.block_data_limit.load(atomic::Ordering::SeqCst) == 0
@@ -1233,23 +1396,6 @@ impl Web3Rpc {
                 Ok(())
             };
 
-            // TODO: log quick_check lik
-            let initial_check = match self.check_health(false, error_handler).await {
-                Err(err) => {
-                    if self.backup {
-                        warn!(?err, "initial health check on {} failed", self);
-                    } else {
-                        error!(?err, "initial health check on {} failed", self);
-                    }
-
-                    false
-                }
-                _ => true,
-            };
-
-            self.healthy
-                .store(self.health_status(initial_check), atomic::Ordering::SeqCst);
-
             tokio::spawn(f)
         } else {
             let rpc = self.clone();
@@ -1263,21 +1409,9 @@ impl Web3Rpc {
                     }
 
                     // TODO: if this fails too many times, reset the connection
-                    match rpc.check_provider().await {
-                        Err(err) => {
-                            rpc.healthy.store(false, atomic::Ordering::SeqCst);
-
-                            // TODO: if rate limit error, set "retry_at"
-                            if rpc.backup {
-                                warn!(?err, "provider check on {} failed", rpc);
-                            } else {
-                                error!(?err, "provider check on {} failed", rpc);
-                            }
-                        }
-                        _ => {
-                            rpc.healthy.store(true, atomic::Ordering::SeqCst);
-                        }
-                    }
+                    let passed =
+                        rpc.observe_health_check(rpc.check_provider().await, Instant::now());
+                    rpc.healthy.store(passed, atomic::Ordering::SeqCst);
 
                     sleep(Duration::from_secs(health_sleep_seconds)).await;
                 }
@@ -1513,8 +1647,12 @@ impl Web3Rpc {
         Ok(())
     }
 
+    pub(super) fn supports_pubsub_batch(&self) -> bool {
+        self.ipc_native_batches || self.ws_native_batches
+    }
+
     pub(crate) fn supports_batch(&self) -> bool {
-        self.ipc_native_batches
+        self.supports_pubsub_batch()
             || (self.ipc_path.is_none() && self.http_client.is_some() && self.http_url.is_some())
     }
 
@@ -1773,7 +1911,7 @@ impl Serialize for Web3Rpc {
     where
         S: Serializer,
     {
-        let mut state = serializer.serialize_struct("Web3Rpc", 25)?;
+        let mut state = serializer.serialize_struct("Web3Rpc", 26)?;
 
         // the url is excluded because it likely includes private information. just show the name that we use in keys
         state.serialize_field("name", &self.name)?;
@@ -1822,7 +1960,14 @@ impl Serialize for Web3Rpc {
 
         state.serialize_field("backup", &self.backup)?;
 
-        state.serialize_field("web3_clientVersion", &self.client_version.read().as_ref())?;
+        state.serialize_field(
+            "web3_clientVersion",
+            &self
+                .client_version
+                .read()
+                .expect("RPC client version lock poisoned")
+                .as_ref(),
+        )?;
 
         match self.block_data_limit.load(atomic::Ordering::SeqCst) {
             u64::MAX => {
@@ -1842,12 +1987,19 @@ impl Serialize for Web3Rpc {
             }
         }
 
+        state.serialize_field("proof_history", &self.proof_history())?;
         state.serialize_field(
             "supports_simulate",
             &self.supports_simulate.load(atomic::Ordering::SeqCst),
         )?;
 
-        state.serialize_field("trace_method_support", &*self.trace_method_support.read())?;
+        state.serialize_field(
+            "trace_method_support",
+            &*self
+                .trace_method_support
+                .read()
+                .expect("RPC trace capability lock poisoned"),
+        )?;
 
         state.serialize_field(
             "latency_queues",
@@ -1874,6 +2026,7 @@ impl Serialize for Web3Rpc {
             &self.total_requests.load(atomic::Ordering::Relaxed),
         )?;
 
+        state.serialize_field("requests_by_block", &self.requests_by_block)?;
         state.serialize_field(
             "backend_batch_requests",
             &self.backend_batch_requests.load(atomic::Ordering::Relaxed),
@@ -1885,7 +2038,13 @@ impl Serialize for Web3Rpc {
         )?;
 
         {
-            let head_delay_ms = self.head_delay.read().latency().as_secs_f32() * 1000.0;
+            let head_delay_ms = self
+                .head_delay
+                .read()
+                .expect("RPC head delay lock poisoned")
+                .latency()
+                .as_secs_f32()
+                * 1000.0;
             state.serialize_field("head_delay_ms", &(head_delay_ms))?;
         }
 
@@ -1945,7 +2104,13 @@ impl fmt::Debug for Web3Rpc {
             &self.supports_simulate.load(atomic::Ordering::SeqCst),
         );
 
-        f.field("trace_method_support", &*self.trace_method_support.read());
+        f.field(
+            "trace_method_support",
+            &*self
+                .trace_method_support
+                .read()
+                .expect("RPC trace capability lock poisoned"),
+        );
 
         f.field("tier", &self.tier.load(atomic::Ordering::SeqCst));
 
@@ -1983,9 +2148,60 @@ mod tests {
     use axum::response::IntoResponse;
     use axum::{routing::get, Router};
     use futures::SinkExt;
+    use sentry::test::with_captured_envelopes_options;
     use std::sync::Mutex;
     use tokio::net::TcpListener;
     use tokio::sync::{mpsc, Notify, Semaphore};
+    use tracing_subscriber::{layer::SubscriberExt, Layer};
+
+    #[test]
+    fn health_failures_report_once_then_remind_and_reset_on_recovery() {
+        let now = Instant::now();
+        let envelopes = with_captured_envelopes_options(
+            || {
+                tracing::subscriber::with_default(
+                    tracing_subscriber::registry().with(
+                        sentry_tracing::ErrorLayer::new()
+                            .with_filter(tracing_subscriber::filter::LevelFilter::WARN),
+                    ),
+                    || {
+                        for backup in [false, true] {
+                            let rpc = Arc::new(Web3Rpc {
+                                backup,
+                                ..Default::default()
+                            });
+                            let reconnected = rpc.clone();
+                            for elapsed in [
+                                Duration::ZERO,
+                                Duration::from_secs(10),
+                                HEALTH_REPORT_INTERVAL - Duration::from_secs(1),
+                                HEALTH_REPORT_INTERVAL,
+                            ] {
+                                assert!(!reconnected.observe_health_check(
+                                    Err(anyhow!("backend unavailable").into()),
+                                    now + elapsed
+                                ));
+                            }
+                            assert!(rpc.observe_health_check(
+                                Ok(()),
+                                now + HEALTH_REPORT_INTERVAL + Duration::from_secs(1)
+                            ));
+                            assert!(!reconnected.observe_health_check(
+                                Err(anyhow!("new outage").into()),
+                                now + HEALTH_REPORT_INTERVAL + Duration::from_secs(2)
+                            ));
+                        }
+                    },
+                )
+            },
+            sentry::ClientOptions::default(),
+        );
+        assert_eq!(
+            envelopes.len(),
+            6,
+            "each backend reports first failure, hourly reminder and new outage"
+        );
+    }
 
     #[derive(Clone)]
     struct WebSocketStubState {
@@ -2142,7 +2358,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let provider = connect_query_ws_pool(format!("ws://{address}").parse().unwrap())
+        let provider = connect_query_ws_pool(format!("ws://{address}").parse().unwrap(), false)
             .await
             .unwrap();
         let (hard_limit_until, _) = watch::channel(Instant::now());
@@ -2234,6 +2450,7 @@ mod tests {
         .unwrap();
         rpcs.by_name
             .write()
+            .unwrap()
             .insert(stub.rpc.name.clone(), stub.rpc.clone());
 
         assert_eq!(rpcs.blocks_by_hash.get(&block_hash).await, None);
@@ -2504,13 +2721,47 @@ mod tests {
                 }
                 check.await.unwrap().unwrap();
                 for (index, method) in TRACE_METHODS.into_iter().enumerate() {
-                    assert_eq!(node.rpc.trace_method_support.read()[method], index % 2 == 0);
+                    assert_eq!(
+                        node.rpc.trace_method_support.read().unwrap()[method],
+                        index % 2 == 0
+                    );
                 }
                 assert_eq!(
                     node.rpc.supports_simulate.load(atomic::Ordering::SeqCst),
                     supports_simulate
                 );
             }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn proof_probe_keeps_recent_history_when_archive_proofs_are_unavailable() {
+        super::super::test_support::with_cleanup(async {
+            let mut node = super::super::batch_tests::Harness::new(4, 64).await;
+            let rpc = node.rpc.clone();
+            let check =
+                super::super::test_support::spawn(async move { rpc.probe_proof_history().await });
+            let head = node.next().await;
+            assert_eq!(head.body["method"], "eth_blockNumber");
+            let id = head.body["id"].clone();
+            head.respond(serde_json::json!({"jsonrpc":"2.0","id":id,"result":"0x1000"}));
+            for block in ["latest", "0xfff", "0xff0", "0xfe0"] {
+                let probe = node.next().await;
+                assert_eq!(probe.body["method"], "eth_getProof");
+                assert_eq!(probe.body["params"][2], block);
+                let id = probe.body["id"].clone();
+                if block == "0xfe0" {
+                    probe.respond(serde_json::json!({"jsonrpc":"2.0","id":id,"error":{
+                        "code": -32000,
+                        "message": "State proofs at historical block 4064 are not supported"
+                    }}));
+                } else {
+                    let proof = EIP1186AccountProofResponse::default();
+                    probe.respond(serde_json::json!({"jsonrpc":"2.0","id":id,"result":proof}));
+                }
+            }
+            assert_eq!(check.await.unwrap().unwrap(), ProofHistory::Depth(16));
         })
         .await;
     }
@@ -2632,7 +2883,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-        let provider = connect_query_ws_pool(format!("ws://{address}").parse().unwrap())
+        let provider = connect_query_ws_pool(format!("ws://{address}").parse().unwrap(), false)
             .await
             .unwrap();
         let (hard_limit_until, _) = watch::channel(Instant::now());
@@ -2834,7 +3085,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-        let provider = connect_query_ws_pool(format!("ws://{address}").parse().unwrap())
+        let provider = connect_query_ws_pool(format!("ws://{address}").parse().unwrap(), false)
             .await
             .unwrap();
         let (hard_limit_until, _) = watch::channel(Instant::now());
@@ -2939,10 +3190,21 @@ mod tests {
         assert!(
             !x.has_block_data(head_block.number() - U64::from(block_data_limit) - U64::from(1),)
         );
-        assert!(x.has_block_data(head_block.number() - U64::from(block_data_limit),));
+        assert!(!x.has_block_data(head_block.number() - U64::from(block_data_limit),));
+        let last_safe_block = head_block.number() - U64::from(block_data_limit) + U64::from(1);
+        assert!(x.has_block_data(last_safe_block));
         assert!(x.has_block_data(head_block.number()));
         assert!(!x.has_block_data(head_block.number() + U64::from(1)));
         assert!(!x.has_block_data(head_block.number() + U64::from(1000)));
+
+        x.head_block_sender
+            .as_ref()
+            .unwrap()
+            .send_replace(Some(BlockHeader::new(Arc::new(header(
+                1_000_001,
+                now + 12,
+            )))));
+        assert!(!x.has_block_data(last_safe_block));
     }
 
     #[test_log::test(tokio::test)]
@@ -3082,7 +3344,7 @@ mod trace_probe_tests {
                 check.await.unwrap().unwrap();
                 for (index, method) in TRACE_METHODS.into_iter().enumerate() {
                     assert_eq!(
-                        node.rpc.trace_method_support.read()[method],
+                        node.rpc.trace_method_support.read().unwrap()[method],
                         index % 2 == generation
                     );
                 }
@@ -3101,7 +3363,7 @@ mod trace_probe_tests {
                     .into_iter()
                     .map(|method| (method, true))
                     .collect();
-                *node.rpc.trace_method_support.write() = original.clone();
+                *node.rpc.trace_method_support.write().unwrap() = original.clone();
                 let rpc = node.rpc.clone();
                 let check =
                     super::super::test_support::spawn(
@@ -3128,7 +3390,7 @@ mod trace_probe_tests {
                         "error":{"code":-32603,"message":"temporary failure"}}));
                 }
                 assert!(check.await.unwrap().is_err());
-                assert_eq!(*node.rpc.trace_method_support.read(), original);
+                assert_eq!(*node.rpc.trace_method_support.read().unwrap(), original);
                 node.quiet().await;
                 node.idle();
             })

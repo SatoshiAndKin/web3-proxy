@@ -1,6 +1,7 @@
 //! Mode contracts exercised through controlled transports and the application routes.
 use super::{
     batch_tests::send_stalled_body,
+    blockchain::BlockHeader,
     fastest_tests::{
         fail, http_request, result, succeed, websocket_client_at, websocket_response,
         websocket_send, without_advancing_time, Fleet,
@@ -12,6 +13,7 @@ use crate::{
     frontend::rpc_proxy_ws::ProxyMode,
     jsonrpc::{SingleRequest, ValidatedRequest},
 };
+use alloy::rpc::types::Header;
 use serde_json::{json, Value};
 use std::sync::{atomic::Ordering, Arc};
 use tokio::time::{timeout, Duration, Instant};
@@ -71,15 +73,61 @@ async fn best_and_fastest_prefer_eligible_primary_over_backup() {
 }
 
 #[tokio::test]
-async fn best_and_fastest_retry_unavailable_historical_state_on_another_backend() {
+async fn best_and_fastest_retry_pruned_state_after_head_advance() {
     super::test_support::with_cleanup(async {
         for mode in [ProxyMode::Best, ProxyMode::Fastest(1)] {
             for method in ["eth_call", "eth_estimateGas"] {
                 let mut fleet = Fleet::new(2, 2).await;
+                fleet.nodes[0].rpc.block_data_limit.store(32, Ordering::SeqCst);
                 let params = json!([
                     {"to":"0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2","data":"0x18160ddd"},
-                    "0x1", {}, {}
+                    "0xb", {}, {}
                 ]);
+                let payload = json!({"jsonrpc":"2.0","id":"prune-race","method":method,"params":params});
+                let call: SingleRequest = sonic_rs::from_str(&payload.to_string()).unwrap();
+                let request = ValidatedRequest::new_with_app(
+                    &fleet.app, mode, None, call.into(),
+                    fleet.app.balanced_rpcs.head_block(), None,
+                ).await.unwrap();
+                let task = fleet.start(request);
+                let selected = fleet.nodes[0].next().await;
+                assert_eq!(selected.body["params"], params);
+                let mut next: Header = Header::default();
+                next.inner.number = 43;
+                fleet.nodes[0].rpc.head_block_sender.as_ref().unwrap()
+                    .send_replace(Some(BlockHeader::new(Arc::new(next))));
+                fail(selected, -32000,
+                    "state not available: historical state 0x6e5d11f01800eeb8114a2bf55958935a632bc2b4702f0390004ecee3b1949e47");
+                let archive = fleet.nodes[1].next().await;
+                assert_eq!(archive.body["params"], params);
+                succeed(archive, json!("0x42"));
+                assert_eq!(result(task).await, json!({"jsonrpc":"2.0","id":"prune-race","result":"0x42"}));
+                assert_eq!(fleet.counts(), [1, 1]);
+                drained(&fleet).await;
+            }
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn best_and_fastest_retry_unavailable_historical_state_on_another_backend() {
+    super::test_support::with_cleanup(async {
+        for mode in [ProxyMode::Best, ProxyMode::Fastest(1)] {
+            let call_params = json!([
+                {"to":"0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2","data":"0x18160ddd"},
+                "0x1", {}, {}
+            ]);
+            let unavailable_state = "historical state d6997db457c1dea1a45c5913d6edb6d92dd81851615ae86c410484b28cd0ef51 is not available";
+            for (method, params, message) in [
+                ("eth_call", call_params.clone(), unavailable_state),
+                ("eth_estimateGas", call_params, unavailable_state),
+                (
+                    "eth_getProof",
+                    json!(["0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", [], "0x1"]),
+                    "State proofs at historical block 1 are not supported",
+                ),
+            ] {
+                let mut fleet = Fleet::new(2, 2).await;
                 let payload = json!({"jsonrpc":"2.0","id":"archive-id","method":method,"params":params});
                 let call: SingleRequest = sonic_rs::from_str(&payload.to_string()).unwrap();
                 let request = ValidatedRequest::new_with_app(
@@ -95,11 +143,7 @@ async fn best_and_fastest_retry_unavailable_historical_state_on_another_backend(
                 let task = fleet.start(request);
                 let pruned = fleet.nodes[0].next().await;
                 assert_eq!(pruned.body["params"], params);
-                fail(
-                    pruned,
-                    -32000,
-                    "historical state d6997db457c1dea1a45c5913d6edb6d92dd81851615ae86c410484b28cd0ef51 is not available",
-                );
+                fail(pruned, -32000, message);
                 let archive = fleet.nodes[1].next().await;
                 assert_eq!(archive.body["params"], params);
                 succeed(archive, json!("0x42"));
@@ -107,6 +151,42 @@ async fn best_and_fastest_retry_unavailable_historical_state_on_another_backend(
                 assert_eq!(fleet.counts(), [1, 1]);
                 drained(&fleet).await;
             }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn proof_routing_uses_proof_depth_instead_of_state_depth() {
+    super::test_support::with_cleanup(async {
+        use super::one::ProofHistory;
+        for mode in [ProxyMode::Best, ProxyMode::Fastest(1), ProxyMode::Versus] {
+            let mut fleet = Fleet::new(2, 2).await;
+            *fleet.nodes[0].rpc.proof_history.write().unwrap() = ProofHistory::Depth(16);
+            *fleet.nodes[1].rpc.proof_history.write().unwrap() = ProofHistory::Depth(u64::MAX);
+            let call = SingleRequest::new(
+                1u64.into(),
+                "eth_getProof".into(),
+                sonic_rs::json!(["0x0000000000000000000000000000000000000000", [], "0x1"]),
+            )
+            .unwrap();
+            let request = ValidatedRequest::new_with_app(
+                &fleet.app,
+                mode,
+                None,
+                call.into(),
+                fleet.app.balanced_rpcs.head_block(),
+                None,
+            )
+            .await
+            .unwrap();
+            let task = fleet.start(request);
+            let proof = fleet.nodes[1].next().await;
+            assert_eq!(proof.body["params"][2], "0x1");
+            succeed(proof, json!({"accountProof":[]}));
+            assert_eq!(result(task).await["result"], json!({"accountProof":[]}));
+            drained(&fleet).await;
+            assert_eq!(fleet.counts(), [0, 1]);
         }
     })
     .await;
@@ -281,7 +361,7 @@ async fn versus_returns_winner_then_finishes_selected_nodes_and_records_successe
         let answer = result(task).await;
         assert_eq!(answer, json!({"jsonrpc":"2.0","id":7,"result":"winner"}));
         request.set_response(answer.to_string().len() as u64);
-        let response_millis = request.response.lock().response_millis;
+        let response_millis = request.response.lock().unwrap().response_millis;
         assert_eq!(fleet.app.frontend_tasks.len(), 1);
         assert_eq!(fleet.counts(), [1, 1, 1, 0]);
         fleet.wait_for_active(&[0, 1, 1, 0]).await;
@@ -308,9 +388,12 @@ async fn versus_returns_winner_then_finishes_selected_nodes_and_records_successe
                 .seconds(),
             0.0
         );
-        assert_eq!(request.response.lock().response_millis, response_millis);
         assert_eq!(
-            request.response.lock().response_bytes,
+            request.response.lock().unwrap().response_millis,
+            response_millis
+        );
+        assert_eq!(
+            request.response.lock().unwrap().response_bytes,
             answer.to_string().len() as u64
         );
         assert_eq!(fleet.counts(), [1, 1, 1, 0]);
@@ -422,11 +505,12 @@ async fn versus_accepts_failure_from_stale_consensus_node(replace: bool) {
             let old = pool
                 .by_name
                 .write()
+                .unwrap()
                 .insert(queued.name.clone(), replacement.rpc.clone())
                 .unwrap();
             assert!(Arc::ptr_eq(&old, &queued));
         } else {
-            let old = pool.by_name.write().remove(&queued.name).unwrap();
+            let old = pool.by_name.write().unwrap().remove(&queued.name).unwrap();
             assert!(Arc::ptr_eq(&old, &queued));
             queued.disconnect_watch.as_ref().unwrap().send_replace(true);
         }
@@ -1051,7 +1135,7 @@ async fn known_transaction_replies_keep_hash_id_and_pending_notification_on_all_
                 let (encoded, hash) = signed_transaction();
                 let mut fleet = Fleet::with_secondary_pool(3, |app| &mut app.protected_rpcs).await;
                 if !private {
-                    fleet.app.protected_rpcs.by_name.write().clear();
+                    fleet.app.protected_rpcs.by_name.write().unwrap().clear();
                 }
                 let mut pending = fleet.app.pending_txid_firehose.subscribe();
                 let (port, server) = fleet.frontend().await;
@@ -1187,7 +1271,7 @@ async fn versus_bundler_pool_without_rankings_finishes_selected_queued_work() {
     super::test_support::with_cleanup(async {
     let mut fleet = Fleet::with_secondary_pool(4, |app| &mut app.bundler_4337_rpcs).await;
     let pool = fleet.app.bundler_4337_rpcs.clone();
-    pool.by_name.write().remove(&fleet.nodes[3].rpc.name);
+    pool.by_name.write().unwrap().remove(&fleet.nodes[3].rpc.name);
     assert!(pool.watch_ranked_rpcs.borrow().is_none());
     let slots: Vec<_> = (0..4)
         .map(|_| fleet.nodes[2].rpc.request_permits.try_acquire().unwrap())
@@ -1206,7 +1290,7 @@ async fn versus_bundler_pool_without_rankings_finishes_selected_queued_work() {
     );
     assert_eq!(fleet.app.frontend_tasks.len(), 1);
     pool.by_name
-        .write()
+        .write().unwrap()
         .insert(fleet.nodes[3].rpc.name.clone(), fleet.nodes[3].rpc.clone());
     drop(slots);
     succeed(fleet.nodes[2].next().await, entries);
@@ -1223,7 +1307,7 @@ async fn versus_bundler_rechecks_identity_and_health_before_admission() {
     for change in ["remove", "replace", "unhealthy"] {
         let mut fleet = Fleet::with_secondary_pool(4, |app| &mut app.bundler_4337_rpcs).await;
         let pool = fleet.app.bundler_4337_rpcs.clone();
-        pool.by_name.write().remove(&fleet.nodes[3].rpc.name);
+        pool.by_name.write().unwrap().remove(&fleet.nodes[3].rpc.name);
         let mut replacement =
             super::batch_tests::Harness::named(&fleet.nodes[2].rpc.name, 4, 64).await;
         let slots: Vec<_> = (0..4)
@@ -1240,11 +1324,11 @@ async fn versus_bundler_rechecks_identity_and_health_before_admission() {
         let queued = &fleet.nodes[2].rpc;
         match change {
             "remove" => {
-                pool.by_name.write().remove(&queued.name);
+                pool.by_name.write().unwrap().remove(&queued.name);
             }
             "replace" => {
                 pool.by_name
-                    .write()
+                    .write().unwrap()
                     .insert(queued.name.clone(), replacement.rpc.clone());
             }
             "unhealthy" => queued.healthy.store(false, Ordering::SeqCst),

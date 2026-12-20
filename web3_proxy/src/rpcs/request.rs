@@ -1,4 +1,4 @@
-use super::one::Web3Rpc;
+use super::one::{RequestsByBlock, Web3Rpc};
 use crate::errors::{Web3ProxyError, Web3ProxyResult};
 use crate::jsonrpc::{
     self, JsonRpcErrorData, JsonRpcResultData, ParsedResponse, ResponsePayload, ValidatedRequest,
@@ -90,6 +90,14 @@ fn history_error_for_request(
     request: &ValidatedRequest,
     error: &JsonRpcErrorData,
 ) -> Option<Web3ProxyError> {
+    let unavailable_state = (error.message.starts_with("historical state ")
+        && error.message.ends_with(" is not available"))
+        || error
+            .message
+            .strip_prefix("state not available: historical state 0x")
+            .is_some_and(|hash| {
+                hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            });
     if request.requires_log_history()
         && error.code == 4444
         && error.message == "pruned history unavailable"
@@ -98,9 +106,15 @@ fn history_error_for_request(
             min: request.min_block_needed(),
             max: request.max_block_needed(),
         })
-    } else if error.code == -32000
-        && error.message.starts_with("historical state ")
-        && error.message.ends_with(" is not available")
+    } else if (error.code == -32000 && unavailable_state)
+        || (request.inner.method() == "eth_getProof"
+            && ((error.code == -32000
+                && error
+                    .message
+                    .starts_with("State proofs at historical block ")
+                && error.message.ends_with(" are not supported"))
+                || (error.code == 4444
+                    && error.message == "distance to target block exceeds maximum proof window")))
     {
         Some(Web3ProxyError::ArchiveRequired {
             min: request.min_block_needed(),
@@ -222,12 +236,16 @@ impl BackendRequest {
     }
 
     fn check_submission(&self) -> Web3ProxyResult<()> {
-        if self.web3_request.expired() {
+        self.check_item_submission(&self.web3_request)
+    }
+
+    fn check_item_submission(&self, request: &ValidatedRequest) -> Web3ProxyResult<()> {
+        if request.expired() {
             return Err(Web3ProxyError::Timeout(None));
         }
         if self.rpc.ipc_path.is_some() {
             if let Some(allowed) = &self.rpc.ipc_allowed_modules {
-                let method = self.web3_request.inner.method();
+                let method = request.inner.method();
                 if !method
                     .split_once('_')
                     .is_some_and(|(module, _)| allowed.iter().any(|allowed| allowed == module))
@@ -236,10 +254,7 @@ impl BackendRequest {
                 }
             }
         }
-        if !self
-            .rpc
-            .can_submit(&self.web3_request, self.allow_unhealthy)
-        {
+        if !self.rpc.can_submit(request, self.allow_unhealthy) {
             return Err(Web3ProxyError::NoHandleReady);
         }
         Ok(())
@@ -259,14 +274,7 @@ impl BackendRequest {
     async fn _request<R: JsonRpcResultData + serde::Serialize>(
         &self,
     ) -> Web3ProxyResult<jsonrpc::SingleResponse<R>> {
-        self.web3_request
-            .response
-            .lock()
-            .backend_rpcs
-            .push(self.rpc.clone());
-        self.rpc
-            .total_requests
-            .fetch_add(1, atomic::Ordering::Relaxed);
+        self.record_attempts(std::iter::once(self.web3_request.as_ref()));
         let response = if self.rpc.ipc_path.is_some() {
             let provider = self
                 .rpc
@@ -323,27 +331,53 @@ impl BackendRequest {
         response
     }
 
-    fn record_batch(&self, requests: &[Arc<ValidatedRequest>]) {
-        for item in requests {
-            item.response.lock().backend_rpcs.push(self.rpc.clone());
+    fn record_attempts<'a>(&self, requests: impl ExactSizeIterator<Item = &'a ValidatedRequest>) {
+        let total = requests.len();
+        let mut counts = RequestsByBlock::default();
+
+        for request in requests {
+            let mut response = request.response.lock().expect("response lock poisoned");
+            response.backend_rpcs.push(self.rpc.clone());
+
+            // A range ending at the head can still need historical data.
+            if response.archive_request {
+                counts.historical += 1;
+            } else {
+                let oldest = request
+                    .request_blocks
+                    .from_block()
+                    .or_else(|| request.request_blocks.to_block());
+                match oldest.zip(request.head_block.as_ref()) {
+                    Some((oldest, head)) if oldest.num() < head.number() => counts.historical += 1,
+                    Some((oldest, head)) if oldest.num() == head.number() => counts.latest += 1,
+                    _ => counts.unknown += 1,
+                }
+            }
         }
+
+        self.rpc.requests_by_block.add(counts);
         self.rpc
             .total_requests
-            .fetch_add(requests.len(), atomic::Ordering::Relaxed);
+            .fetch_add(total, atomic::Ordering::Relaxed);
+    }
+
+    fn record_batch(&self, requests: &[Arc<ValidatedRequest>]) {
+        self.record_attempts(requests.iter().map(Arc::as_ref));
         self.rpc
             .backend_batch_requests
             .fetch_add(1, atomic::Ordering::Relaxed);
     }
 
-    async fn ipc_batch(
+    async fn pubsub_batch(
         &self,
         requests: &[Arc<ValidatedRequest>],
     ) -> Web3ProxyResult<Vec<ParsedResponse>> {
-        let pool = self
-            .rpc
-            .ipc_provider
-            .load_full()
-            .context("IPC provider is not connected")?;
+        let pool = if self.rpc.ipc_native_batches {
+            self.rpc.ipc_provider.load_full()
+        } else {
+            self.rpc.ws_query_pool.load_full()
+        }
+        .context("pubsub query pool is not connected")?;
         let query = pool.query_weighted(requests.len());
         let client = query.client();
         let mut positions = hashbrown::HashMap::with_capacity(requests.len());
@@ -373,7 +407,7 @@ impl BackendRequest {
         for reply in replies {
             let index = positions
                 .remove(&reply.id)
-                .context("unknown or duplicate IPC reply ID")?;
+                .context("unknown or duplicate pubsub batch reply ID")?;
             let id = Default::default();
             let parsed = match reply.payload {
                 AlloyResponsePayload::Success(result) => {
@@ -395,7 +429,10 @@ impl BackendRequest {
         }
         ordered
             .into_iter()
-            .map(|item| item.context("missing IPC batch reply").map_err(Into::into))
+            .map(|item| {
+                item.context("missing pubsub batch reply")
+                    .map_err(Into::into)
+            })
             .collect()
     }
 
@@ -405,7 +442,9 @@ impl BackendRequest {
         requests: &[Arc<ValidatedRequest>],
         started_at: Instant,
     ) -> Vec<Web3ProxyResult<ParsedResponse>> {
-        responses
+        let completed_at = Instant::now();
+        let mut any_success = false;
+        let results = responses
             .into_iter()
             .zip(requests)
             .map(|(mut response, item)| {
@@ -416,12 +455,30 @@ impl BackendRequest {
                     rpc: self.rpc.clone(),
                     allow_unhealthy: self.allow_unhealthy,
                 };
-                match handle.check_response(Ok(response.into()), started_at) {
-                    Ok(jsonrpc::SingleResponse::Parsed(response)) => Ok(response),
+                match handle.check_response(Ok(response.into()), started_at, completed_at, false) {
+                    Ok(jsonrpc::SingleResponse::Parsed(response)) => {
+                        any_success |= matches!(response.payload, ResponsePayload::Success { .. });
+                        Ok(response)
+                    }
                     Err(error) => Err(error),
                 }
             })
-            .collect()
+            .collect();
+
+        // Every item shares the same backend exchange. Feed its RTT to
+        // Peak EWMA once, while keeping the median weighted by successful calls.
+        if any_success {
+            let sample = requests.iter().find_map(|item| item.perf_sample);
+            let mut timing =
+                crate::perf::Stage::new(sample, "batch_peak_ewma_enqueue", &self.rpc.name);
+            self.rpc
+                .peak_latency
+                .as_ref()
+                .unwrap()
+                .report_at(completed_at.duration_since(started_at), completed_at);
+            timing.finish();
+        }
+        results
     }
 
     async fn pubsub_request<R: JsonRpcResultData>(
@@ -480,6 +537,8 @@ impl BackendRequest {
         &self,
         mut response: Web3ProxyResult<jsonrpc::SingleResponse<R>>,
         start: Instant,
+        completed_at: Instant,
+        report_peak: bool,
     ) -> Web3ProxyResult<jsonrpc::SingleResponse<R>> {
         if let Err(error) = &response {
             self.check_transport_error(error, start);
@@ -498,7 +557,7 @@ impl BackendRequest {
         if self.web3_request.expired() {
             return Err(Web3ProxyError::Timeout(None));
         }
-        let latency = start.elapsed();
+        let latency = completed_at.duration_since(start);
 
         trace!(
             "response from {} for {}: {:?}",
@@ -525,7 +584,13 @@ impl BackendRequest {
                 "latency_report_enqueue",
                 &self.rpc.name,
             );
-            self.rpc.peak_latency.as_ref().unwrap().report(latency);
+            if report_peak {
+                self.rpc
+                    .peak_latency
+                    .as_ref()
+                    .unwrap()
+                    .report_at(latency, completed_at);
+            }
             self.rpc.median_latency.as_ref().unwrap().record(latency);
             timing.finish();
         } else {
@@ -731,10 +796,10 @@ impl OpenRequestHandle {
         }
         let permits = &self.request.rpc.request_permits;
         let size = desired.min(permits.max_backend_batch_items());
-        if !self.request.rpc.ipc_native_batches {
+        if !self.request.rpc.supports_pubsub_batch() {
             return size;
         }
-        // Keep the IPC admission budget in logical calls even when several
+        // Keep the pubsub admission budget in logical calls even when several
         // calls share a frame. A partial reservation can still be dispatched.
         if let Some(additional) = permits.try_reserve_additional(size.saturating_sub(1)) {
             self.permit.merge(additional);
@@ -761,7 +826,7 @@ impl OpenRequestHandle {
         let response = timeout_at(request.web3_request.expire_at(), request._request())
             .await
             .unwrap_or_else(|error| Err(error.into()));
-        let result = request.check_response(response, start);
+        let result = request.check_response(response, start, Instant::now(), true);
         timing.finish();
         result
     }
@@ -782,7 +847,7 @@ impl OpenRequestHandle {
             mut permit,
         } = self;
         request.web3_request = requests[0].clone();
-        if request.rpc.ipc_native_batches {
+        if request.rpc.supports_pubsub_batch() {
             let reserved = permit.num_permits();
             if requests.len() > reserved {
                 return Err(Web3ProxyError::NoHandleReady);
@@ -791,7 +856,8 @@ impl OpenRequestHandle {
                 drop(permit.split(reserved - requests.len()));
             }
         }
-        if !request.rpc.supports_batch() || (request.rpc.ipc_native_batches && requests.len() == 1)
+        if !request.rpc.supports_batch()
+            || (request.rpc.supports_pubsub_batch() && requests.len() == 1)
         {
             if requests.len() != 1 {
                 return Err(
@@ -804,12 +870,7 @@ impl OpenRequestHandle {
         }
         request.check_submission()?;
         for item in &requests[1..] {
-            if item.expired() {
-                return Err(Web3ProxyError::Timeout(None));
-            }
-            if !request.rpc.can_submit(item, request.allow_unhealthy) {
-                return Err(Web3ProxyError::NoHandleReady);
-            }
+            request.check_item_submission(item)?;
         }
         if Instant::now() >= deadline {
             return Err(Web3ProxyError::Timeout(None));
@@ -817,8 +878,8 @@ impl OpenRequestHandle {
         let _active = ActiveRequestGuard::new(&request.rpc, permit);
         let started_at = Instant::now();
         let result = timeout_at(deadline, async {
-            if request.rpc.ipc_native_batches {
-                let responses = request.ipc_batch(requests).await?;
+            if request.rpc.supports_pubsub_batch() {
+                let responses = request.pubsub_batch(requests).await?;
                 return Ok(request.check_batch_responses(responses, requests, started_at));
             }
             let client = request
@@ -907,12 +968,14 @@ impl OpenRequestHandle {
 
 #[cfg(test)]
 mod tests {
-    use super::{backend_transport_failure, history_error_for_request};
+    use super::{backend_transport_failure, history_error_for_request, BackendRequest};
     use crate::block_number::{BlockNumOrHash, RequestBlocks};
     use crate::errors::Web3ProxyError;
     use crate::jsonrpc::{JsonRpcErrorData, RequestOrMethod, SingleRequest, ValidatedRequest};
+    use crate::rpcs::blockchain::BlockHeader;
     use crate::rpcs::one::{RequestPermits, Web3Rpc};
     use alloy::primitives::U64;
+    use alloy::rpc::types::Header;
     use axum::extract::State;
     use axum::http::header::CONTENT_TYPE;
     use axum::{routing::post, Router};
@@ -959,6 +1022,59 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn backend_attempt_stats_distinguish_latest_and_historical_blocks() {
+        let mut header: Header = Default::default();
+        header.inner.number = 200;
+        let head = BlockHeader::new(Arc::new(header));
+        let latest = Arc::new(ValidatedRequest {
+            request_blocks: RequestBlocks::Point {
+                block_needed: (&head).into(),
+            },
+            head_block: Some(head.clone()),
+            ..Default::default()
+        });
+        let historical = Arc::new(ValidatedRequest {
+            request_blocks: RequestBlocks::Range {
+                from_block: BlockNumOrHash::Num(U64::from(50)),
+                to_block: (&head).into(),
+            },
+            head_block: Some(head),
+            ..Default::default()
+        });
+        let unknown = request("eth_getTransactionByHash");
+        let rpc = Arc::new(Web3Rpc {
+            head_block_sender: Some(watch::channel(None).0),
+            median_latency: Some(latency::RollingQuantileLatency::spawn_median(1).await),
+            peak_latency: Some(latency::PeakEwmaLatency::spawn(
+                Duration::from_secs(15),
+                1,
+                Duration::from_secs(1),
+            )),
+            ..Default::default()
+        });
+        let backend = BackendRequest {
+            web3_request: latest.clone(),
+            rpc: rpc.clone(),
+            error_handler: Default::default(),
+            allow_unhealthy: false,
+        };
+
+        // An attempt counts even when the backend fails to return a response.
+        assert!(backend._request::<Arc<OwnedLazyValue>>().await.is_err());
+        backend.record_batch(&[unknown.clone(), historical, latest]);
+        unknown.response.lock().unwrap().archive_request = true;
+        backend.record_attempts(std::iter::once(unknown.as_ref()));
+
+        let status = serde_json::to_value(&*rpc).unwrap();
+        assert_eq!(status["total_requests"], 5);
+        assert_eq!(status["backend_batch_requests"], 1);
+        assert_eq!(
+            status["requests_by_block"],
+            serde_json::json!({"latest": 2, "historical": 2, "unknown": 1})
+        );
+    }
+
     #[test]
     fn geth_pruned_log_history_error_retries_only_log_requests() {
         let error = JsonRpcErrorData {
@@ -994,6 +1110,7 @@ mod tests {
         for message in [
             "historical state d6997db457c1dea1a45c5913d6edb6d92dd81851615ae86c410484b28cd0ef51 is not available",
             "historical state is not available",
+            "state not available: historical state 0x6e5d11f01800eeb8114a2bf55958935a632bc2b4702f0390004ecee3b1949e47",
         ] {
             let error = JsonRpcErrorData {
                 code: -32000,
@@ -1016,6 +1133,16 @@ mod tests {
             (3, "historical state is not available"),
             (-32000, "historical state is corrupt"),
             (-32000, "unauthorized: historical state is not available"),
+            (-32000, "state not available: historical state corrupt"),
+            (-32000, "state not available: historical state 0x1234"),
+            (
+                3,
+                "state not available: historical state 0x6e5d11f01800eeb8114a2bf55958935a632bc2b4702f0390004ecee3b1949e47",
+            ),
+            (
+                -32000,
+                "state not available: historical state 0x6e5d11f01800eeb8114a2bf55958935a632bc2b4702f0390004ecee3b1949e47: execution reverted",
+            ),
             (
                 -32000,
                 "historical state is not available: execution reverted",
@@ -1146,7 +1273,7 @@ mod tests {
                 backend.web3_request.id(),
             );
             backend
-                .check_response(Ok(response.into()), Instant::now())
+                .check_response(Ok(response.into()), Instant::now(), Instant::now(), true)
                 .unwrap();
         }
         let mismatch = crate::jsonrpc::ParsedResponse::from_result(
@@ -1154,7 +1281,7 @@ mod tests {
             sonic_rs::to_lazyvalue(&"wrong-id").unwrap(),
         );
         assert!(backend
-            .check_response(Ok(mismatch.into()), Instant::now())
+            .check_response(Ok(mismatch.into()), Instant::now(), Instant::now(), true)
             .is_err());
         let peak = rpc.peak_latency.as_ref().unwrap().queue_stats();
         assert_eq!(peak.used_capacity, 1);
@@ -1165,6 +1292,113 @@ mod tests {
         assert_eq!(median.used_capacity, 2);
         assert_eq!(median.dropped_full, 0);
         assert_eq!(median.dropped_closed, 0);
+    }
+
+    #[tokio::test]
+    async fn peak_ewma_records_one_sample_per_successful_batch_exchange() {
+        #[derive(Clone)]
+        struct Writer(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Writer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let rpc = Arc::new(Web3Rpc {
+            peak_latency: Some(latency::PeakEwmaLatency::spawn(
+                Duration::from_secs(15),
+                1,
+                Duration::from_secs(1),
+            )),
+            median_latency: Some(latency::RollingQuantileLatency::spawn_median(8).await),
+            ..Default::default()
+        });
+        let request = ValidatedRequest::new_internal("eth_call".into(), &json!([]), None, None)
+            .await
+            .unwrap();
+        let mut requests = vec![request.clone()];
+        for id in [10, 11] {
+            let mut item =
+                ValidatedRequest::new_internal("eth_call".into(), &json!([]), None, None)
+                    .await
+                    .unwrap();
+            Arc::get_mut(&mut item).unwrap().perf_sample = std::num::NonZeroU64::new(id);
+            requests.push(item);
+        }
+        let backend = super::BackendRequest {
+            web3_request: request.clone(),
+            error_handler: Default::default(),
+            rpc: rpc.clone(),
+            allow_unhealthy: false,
+        };
+        let success = || {
+            crate::jsonrpc::ParsedResponse::from_result(
+                Arc::new(sonic_rs::to_lazyvalue(&"0x1").unwrap()),
+                request.id(),
+            )
+        };
+
+        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = Writer(output.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let responses = backend.check_batch_responses(
+            [success(), success(), success()],
+            &requests,
+            Instant::now(),
+        );
+        assert!(responses.iter().all(Result::is_ok));
+        let peak = rpc.peak_latency.as_ref().unwrap().queue_stats();
+        assert_eq!(peak.used_capacity, 1);
+        assert_eq!(peak.dropped_full, 0);
+        let median = rpc.median_latency.as_ref().unwrap().queue_stats();
+        assert_eq!(median.used_capacity, 3);
+
+        let revert = || {
+            crate::jsonrpc::ParsedResponse::from_error(
+                JsonRpcErrorData {
+                    code: 3,
+                    message: "execution reverted".into(),
+                    data: None,
+                },
+                request.id(),
+            )
+        };
+        let responses = backend.check_batch_responses(
+            [revert(), revert(), revert()],
+            &requests,
+            Instant::now(),
+        );
+        assert!(responses.iter().all(Result::is_ok));
+        let peak = rpc.peak_latency.as_ref().unwrap().queue_stats();
+        assert_eq!(peak.used_capacity, 1);
+        assert_eq!(peak.dropped_full, 0);
+        assert_eq!(
+            rpc.median_latency
+                .as_ref()
+                .unwrap()
+                .queue_stats()
+                .used_capacity,
+            3
+        );
+        assert!(latency::flush_diagnostics(Duration::from_secs(2)));
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let mut shared = output
+            .lines()
+            .filter(|line| line.contains("batch_peak_ewma_enqueue"));
+        let event = shared
+            .next()
+            .expect("sampled batch must time its shared enqueue");
+        assert!(event.contains("sample=10") && event.contains("complete=true"));
+        assert!(shared.next().is_none());
     }
 
     #[tokio::test]
