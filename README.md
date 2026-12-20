@@ -26,9 +26,20 @@ Best, Fastest, Versus, and batches exclude unsupported backends for that method.
 
 Set `backup = true` on standby RPCs. Backups still report heads and take part in consensus. `app.max_head_block_lag` sets the maximum allowed lag from the newest observed head; the Ethereum default is 5 blocks. Primary consensus at the limit remains valid. Lag greater than the limit makes those primaries unavailable for current-head requests. A healthy lagging primary can still serve explicit historical requests within its state or log history limits.
 
-Best, Fastest, Versus, and batches use suitable primaries first. For head-bound requests, backups must agree with the consensus head by hash or known ancestry. Backups can serve a request when all suitable primaries have failed, are unhealthy, lack its data, have no free physical request slots, or are rate limited. Fastest does not add backups to fill its race while a primary attempt remains active. Versus chooses one class at the start and keeps its fixed-node, no-replacement contract. Pending batch calls can use backups after primary capacity fills; calls already running are not duplicated.
+Best, Fastest, Versus, and batches use suitable primaries first. When healthy
+primaries have full slots, pending calls wait for a primary permit within the
+original request deadline. Backups become eligible when every suitable primary
+is rate-limited, offline, or outside the allowed head lag. A primary that lacks
+the requested method or history is outside that request's suitable set.
+Head-bound backups must agree with consensus by hash or known ancestry.
+Fastest keeps in-flight attempts in one class. Versus selects one class at the
+start and keeps its fixed comparison set.
 
-Full-block cache fetches follow the same primary-first rule. A backup header one block ahead does not trigger a backup full-block download while primary consensus remains within the allowed lag. Backup head subscriptions or polls and health checks remain active and can still generate provider traffic. The `backups_needed` status field describes consensus votes, not every request fallback. For now, `latest` uses the primary consensus head within the lag limit rather than waiting for the newer local head; see the follow-up in `TODO.md`.
+A backup header that arrives first within the lag limit does not trigger
+failover or a backup full-block download. `latest` uses primary consensus.
+A request explicitly pinned to the newer height can wait for consensus within
+its original connection deadline. Backup head subscriptions and health checks
+remain active. The `backups_needed` status field describes consensus votes.
 
 HTTP clients can send gzip-compressed JSON-RPC bodies with `Content-Encoding: gzip`
 and `Content-Type: application/json`. The proxy accepts plain and `identity`
@@ -373,6 +384,8 @@ Run [ethspam](https://github.com/shazow/ethspam) and [versus](https://github.com
 Give `--stop-after` a total request count. The duration form, such as `--stop-after=10s`, has a timer bug in the current `versus` release. It exits with `context deadline exceeded` and does not print the test report.
 
 The `ethspam` `--rpc` endpoint supplies current chain data for generated requests. The final `versus` URL is the load-test target. To keep the initial `eth_getBlockByNumber` request out of the proxy results, give `ethspam` a direct RPC endpoint for the same chain. The `--method` option replaces the default method map, so specify each method that you want with a positive weight. Do not set `--ratelimit` for a throughput test because it can prevent `versus` from keeping all workers busy.
+
+For matched canary burst trials, use the [production-backed replay harness](scripts/burst-replay/README.md).
 
 ### Repeatable proxy-overhead measurement
 

@@ -224,6 +224,12 @@ impl App {
                         None
                     }
                 };
+                if let Some(recovery) = candidates
+                    .as_ref()
+                    .and_then(|rpcs| rpcs.primary_recovery_at())
+                {
+                    wake_at = Some(wake_at.unwrap().min(recovery));
+                }
                 let connections = candidates
                     .as_ref()
                     .map(|rpcs| rpcs.connections())
@@ -269,7 +275,6 @@ impl App {
                             &rpc,
                             &calls[index].exhausted,
                             ready.first().map(|handle| handle.clone_connection().backup),
-                            None,
                         )
                     {
                         continue;
@@ -302,7 +307,7 @@ impl App {
                     self.balanced_rpcs
                         .rpcs_for_request(&calls[i].request)
                         .is_ok_and(|candidates| {
-                            candidates.can_use(&rpc, &calls[i].exhausted, None, Some(&rpc))
+                            candidates.can_use(&rpc, &calls[i].exhausted, None)
                                 && rpc.can_submit(&calls[i].request, false)
                         })
                 })
@@ -325,6 +330,23 @@ impl App {
                     let rpc = handle.clone_connection();
                     while remaining > 0 {
                         let count = handle.reserve_batch_size(remaining);
+                        if rpc.backup {
+                            let Some(&next) = pending
+                                .iter()
+                                .find(|&&index| !calls[index].exhausted.contains(&rpc.name))
+                            else {
+                                break;
+                            };
+                            if !self
+                                .balanced_rpcs
+                                .rpcs_for_request(&calls[next].request)
+                                .is_ok_and(|candidates| {
+                                    candidates.can_use(&rpc, &calls[next].exhausted, None)
+                                })
+                            {
+                                break;
+                            }
+                        }
                         let indices = pending.take(count, |index| {
                             !calls[index].exhausted.contains(&rpc.name)
                                 && rpc.can_submit(&calls[index].request, false)

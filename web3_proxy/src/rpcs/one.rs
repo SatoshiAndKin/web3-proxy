@@ -113,6 +113,7 @@ impl RequestPermits {
             .ok()
     }
 
+    #[cfg(test)]
     pub(super) fn has_capacity(&self) -> bool {
         self.semaphore.available_permits() > 0
     }
@@ -176,6 +177,9 @@ pub struct Web3Rpc {
     /// keep track of hard limits
     /// hard_limit_until is only inside an Option so that the "Default" derive works. it will always be set.
     pub(super) hard_limit_until: Option<watch::Sender<Instant>>,
+    /// Rate limits and demonstrable disconnections permit query failover.
+    /// A cooldown after an invalid response only delays reuse of the primary.
+    pub(super) failover_until: std::sync::Mutex<Option<Instant>>,
     /// used for ensuring enough requests are available before advancing the head block
     pub(super) soft_limit: u32,
     /// use web3 queries to find the block data limit for archive/pruned nodes
@@ -394,6 +398,7 @@ impl Web3Rpc {
             created_at: Some(created_at),
             display_name: config.display_name,
             hard_limit_until: Some(hard_limit_until),
+            failover_until: Default::default(),
             head_block_sender: Some(head_block),
             http_url,
             http_client,
@@ -1659,18 +1664,30 @@ impl Web3Rpc {
             || (self.ipc_path.is_none() && self.http_client.is_some() && self.http_url.is_some())
     }
 
+    pub(super) fn can_serve_request(&self, request: &ValidatedRequest) -> bool {
+        self.supports_request(request)
+            && self.healthy.load(atomic::Ordering::SeqCst)
+            && (self.head_observation_publisher.is_none()
+                || [request.min_block_needed(), request.max_block_needed()]
+                    .into_iter()
+                    .flatten()
+                    .all(|block| self.has_data_for_request(request, block)))
+    }
+
+    pub(super) fn failover_retry_at(&self, now: Instant) -> Option<Instant> {
+        if self.next_available(now) <= now {
+            return None;
+        }
+        self.failover_until
+            .lock()
+            .expect("failover cooldown lock poisoned")
+            .filter(|until| *until > now)
+    }
+
     /// Recheck mutable backend state while holding the reserved slot.
     pub(crate) fn can_submit(&self, request: &ValidatedRequest, allow_unhealthy: bool) -> bool {
         let now = Instant::now();
-        self.next_available(now) <= now
-            && (allow_unhealthy
-                || (self.supports_request(request)
-                    && self.healthy.load(atomic::Ordering::SeqCst)
-                    && (self.head_observation_publisher.is_none()
-                        || [request.min_block_needed(), request.max_block_needed()]
-                            .into_iter()
-                            .flatten()
-                            .all(|block| self.has_data_for_request(request, block)))))
+        self.next_available(now) <= now && (allow_unhealthy || self.can_serve_request(request))
     }
 
     pub async fn try_request_handle(
