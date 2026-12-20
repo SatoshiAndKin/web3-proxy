@@ -299,9 +299,17 @@ impl RequestBlocks {
         connect_deadline: Instant,
     ) -> Web3ProxyResult<Self> {
         let mut blocks = Self::try_new(request, head_block.as_ref(), app).await;
+        let omitted_log_end = request.method == "eth_getLogs"
+            && request
+                .params
+                .get(0)
+                .is_some_and(|filter| filter.get("toBlock").is_none());
         let requested = match &blocks {
             Err(Web3ProxyError::UnknownBlockNumber { unknown, .. }) => Some(*unknown),
             Ok(Self::Range { to_block, .. }) => Some(to_block.num()),
+            // An omitted end means the accepted head. An explicit future
+            // start can become a valid range once the local head catches up.
+            Err(Web3ProxyError::RangeInvalid { from, .. }) if omitted_log_end => Some(from.num()),
             _ => None,
         };
 
@@ -311,6 +319,15 @@ impl RequestBlocks {
                 .wait_for_backup_first_head(pinned, requested, connect_deadline)
                 .await?
             {
+                if omitted_log_end {
+                    if let Some(filter) = request
+                        .params
+                        .get_mut(0)
+                        .and_then(|value| value.as_object_mut())
+                    {
+                        filter.insert("toBlock", json!(accepted.number()));
+                    }
+                }
                 *head_block = Some(accepted);
                 blocks = Self::try_new(request, head_block.as_ref(), Some(app)).await;
             }

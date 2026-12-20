@@ -68,6 +68,7 @@ impl Web3Rpcs {
             if pending.len() < limit {
                 let candidates = self.try_rpcs_for_request(request).await;
                 if let Ok(candidates) = candidates {
+                    retry_at = candidates.primary_recovery_at();
                     for rpc in candidates.connections() {
                         if pending.len() >= limit {
                             break;
@@ -77,7 +78,6 @@ impl Web3Rpcs {
                                 &rpc,
                                 &exhausted,
                                 active.values().next().map(|node| node.backup),
-                                None,
                             )
                         {
                             continue;
@@ -138,7 +138,7 @@ impl Web3Rpcs {
                         let rpc = handle.clone_connection();
                         let eligible = self.try_rpcs_for_request(request).await.ok().is_some_and(|candidates| {
                             candidates.connections().iter().any(|candidate| Arc::ptr_eq(candidate, &rpc))
-                                && candidates.can_use(&rpc, &exhausted, active.values().next().map(|node| node.backup), Some(&rpc))
+                                && candidates.can_use(&rpc, &exhausted, active.values().next().map(|node| node.backup))
                         });
                         if eligible && rpc.can_submit(request, false) {
                             active.insert(rpc.name.clone(), rpc.clone());
