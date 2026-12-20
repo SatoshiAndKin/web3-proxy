@@ -1,5 +1,7 @@
 use alloy::providers::{IpcConnect, Provider, ProviderBuilder, RootProvider, WsConnect};
+use alloy::pubsub::{ConnectionHandle, PubSubConnect};
 use alloy::transports::ws::WebSocketConfig;
+use alloy::transports::TransportResult;
 use std::{
     path::PathBuf,
     sync::{
@@ -144,10 +146,13 @@ pub(super) async fn connect_ipc_pool(
     ))
 }
 
-pub(super) async fn connect_query_ws_pool(url: Url) -> Web3ProxyResult<PubSubProviderPool> {
+pub(super) async fn connect_query_ws_pool(
+    url: Url,
+    native_batches: bool,
+) -> Web3ProxyResult<PubSubProviderPool> {
     let (first, second, subscriptions) = tokio::try_join!(
-        connect_query_ws(url.clone()),
-        connect_query_ws(url.clone()),
+        connect_ws_configured(url.clone(), query_ws_config(), native_batches),
+        connect_ws_configured(url.clone(), query_ws_config(), native_batches),
         connect_ws(url)
     )?;
     Ok(PubSubProviderPool::new(
@@ -188,26 +193,43 @@ async fn connect_ipc_with_batches(
 }
 
 pub async fn connect_ws(url: Url) -> Web3ProxyResult<AlloyWsProvider> {
-    connect_ws_configured(url, WebSocketConfig::default()).await
+    connect_ws_configured(url, WebSocketConfig::default(), false).await
 }
 
-pub(super) async fn connect_query_ws(url: Url) -> Web3ProxyResult<AlloyWsProvider> {
-    connect_ws_configured(url, query_ws_config()).await
+struct BatchWsConnect(WsConnect);
+
+impl PubSubConnect for BatchWsConnect {
+    fn is_local(&self) -> bool {
+        self.0.is_local()
+    }
+
+    async fn connect(&self) -> TransportResult<ConnectionHandle> {
+        Ok(self.0.connect().await?.with_wire_batches(true))
+    }
+
+    async fn try_reconnect(&self) -> TransportResult<ConnectionHandle> {
+        Ok(self.0.try_reconnect().await?.with_wire_batches(true))
+    }
 }
 
 async fn connect_ws_configured(
     url: Url,
     config: WebSocketConfig,
+    native_batches: bool,
 ) -> Web3ProxyResult<AlloyWsProvider> {
     if !url.scheme().starts_with("ws") {
         return Err(anyhow::anyhow!("only WebSocket servers are supported: {url}").into());
     }
 
-    let provider = ProviderBuilder::default()
-        .connect_ws(WsConnect::new(url.as_str()).with_config(config))
-        .await?;
-
-    Ok(provider)
+    let connector = WsConnect::new(url.as_str()).with_config(config);
+    let builder = ProviderBuilder::default();
+    if native_batches {
+        Ok(builder
+            .connect_pubsub_with(BatchWsConnect(connector))
+            .await?)
+    } else {
+        Ok(builder.connect_ws(connector).await?)
+    }
 }
 
 #[cfg(test)]
@@ -348,9 +370,13 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let provider = connect_query_ws(format!("ws://{address}").parse().unwrap())
-            .await
-            .unwrap();
+        let provider = connect_ws_configured(
+            format!("ws://{address}").parse().unwrap(),
+            query_ws_config(),
+            false,
+        )
+        .await
+        .unwrap();
         let params = serde_json::value::RawValue::from_string("[]".into()).unwrap();
         let result = tokio::time::timeout(
             Duration::from_secs(10),
@@ -451,7 +477,7 @@ mod hol_tests {
                 }
                 while let Some(result) = handlers.join_next().await { result.unwrap(); }
             });
-            let pool = Arc::new(connect_query_ws_pool(format!("ws://{address}").parse().unwrap()).await.unwrap());
+            let pool = Arc::new(connect_query_ws_pool(format!("ws://{address}").parse().unwrap(), false).await.unwrap());
             let provider = pool.subscription();
             let subscription = provider.subscribe_pending_transactions().await.unwrap();
             let mut events = subscription.into_stream();
