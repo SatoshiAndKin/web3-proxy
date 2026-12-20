@@ -785,50 +785,6 @@ impl OpenRequestHandle {
     pub fn batch_capacity(&self) -> usize {
         self.request.rpc.request_permits.max_concurrent_requests()
     }
-    fn packet_width(&self, available: usize, pending: usize) -> usize {
-        let rpc = &self.request.rpc;
-        if !rpc.supports_batch() {
-            return 1;
-        }
-        let width = pending.min(rpc.request_permits.max_backend_batch_items());
-        if rpc.ipc_native_batches {
-            width.min(available)
-        } else {
-            width
-        }
-    }
-
-    pub(crate) fn estimated_batch_throughput(&self, pending: usize) -> usize {
-        let rpc = &self.request.rpc;
-        let available = rpc.request_permits.available() + self.permit.num_permits();
-        let width = self.packet_width(available, pending);
-        let permits_per_packet = if rpc.ipc_native_batches { width } else { 1 };
-        let per_item = rpc
-            .batch_throughput
-            .time_per_item(width)
-            .unwrap_or_else(|| {
-                // Cold estimates use the observed median RPC time as a per-item prior.
-                rpc.median_latency
-                    .as_ref()
-                    .map_or(Duration::ZERO, |latency| latency.latency())
-                    .max(Duration::from_millis(1))
-            });
-        let parallel_packets = available as f64 / permits_per_packet as f64;
-        (parallel_packets / per_item.as_secs_f64()).round().max(1.0) as usize
-    }
-
-    pub(crate) fn observe_batch_throughput(
-        rpc: &Web3Rpc,
-        sent: usize,
-        elapsed: Duration,
-        result: &Web3ProxyResult<Vec<Web3ProxyResult<ParsedResponse>>>,
-    ) {
-        let usable = result.as_ref().map_or(0, |replies| {
-            replies.iter().filter(|reply| reply.is_ok()).count()
-        });
-        rpc.batch_throughput.observe(sent, usable, elapsed);
-    }
-
     pub fn reserve_batch_size(&mut self, desired: usize) -> usize {
         if !self.supports_batch() {
             return 1;

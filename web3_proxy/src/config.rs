@@ -77,10 +77,6 @@ pub struct AppConfig {
     #[serde_inline_default(DEFAULT_FASTEST_RPCS)]
     pub fastest_rpcs: usize,
 
-    /// Allocate large eth_call batches by measured backend work per second.
-    #[serde(default)]
-    pub batch_throughput_scoring: bool,
-
     /// erigon defaults to pruning beyond 90,000 blocks
     #[serde_inline_default(90_000u64)]
     pub archive_depth: u64,

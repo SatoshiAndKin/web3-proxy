@@ -146,18 +146,13 @@ async fn send_packet(
     handle: OpenRequestHandle,
     indices: Vec<usize>,
     requests: Vec<Arc<ValidatedRequest>>,
-    measure_throughput: bool,
 ) -> (
     Vec<usize>,
     Arc<Web3Rpc>,
     Web3ProxyResult<Vec<Web3ProxyResult<ParsedResponse>>>,
 ) {
     let rpc = handle.clone_connection();
-    let start = measure_throughput.then(Instant::now);
     let result = handle.request_batch(&requests).await;
-    if let Some(start) = start {
-        OpenRequestHandle::observe_batch_throughput(&rpc, requests.len(), start.elapsed(), &result);
-    }
     (indices, rpc, result)
 }
 
@@ -194,7 +189,7 @@ impl App {
             let mut wake_at = pending.next_deadline();
 
             let first = pending.iter().next().copied();
-            if let Some(first) = first {
+            let candidates = if let Some(first) = first {
                 let request = &calls[first].request;
                 if !found_backend && request.connect_timeout() {
                     for index in pending.take(pending.len(), |_| true) {
@@ -293,55 +288,43 @@ impl App {
                         Ok(OpenRequestResult::Failed) | Err(_) => {}
                     }
                 }
-            }
+                candidates
+            } else {
+                None
+            };
 
             let had_reservations = !ready.is_empty();
+            if had_reservations && matches!(updates.has_changed(), Ok(true)) {
+                continue;
+            }
+            // Calls on this path share a method, head and block range. Reuse
+            // the ranking for this pass, but check live admission state and
+            // each call's retry exclusions before spending a reservation.
             ready.retain(|handle| {
                 let rpc = handle.clone_connection();
-                pending.iter().any(|&i| {
-                    self.balanced_rpcs
-                        .rpcs_for_request(&calls[i].request)
-                        .is_ok_and(|candidates| {
+                candidates.as_ref().is_some_and(|candidates| {
+                    candidates.contains_connection(&rpc)
+                        && first.is_some_and(|i| rpc.can_submit(&calls[i].request, false))
+                        && pending.iter().any(|&i| {
                             candidates.can_use(&rpc, &calls[i].exhausted, None, Some(&rpc))
-                                && rpc.can_submit(&calls[i].request, false)
                         })
                 })
             });
             if had_reservations && ready.is_empty() {
                 continue;
             }
-            // Fill ready native batch capacity first. The throughput policy
-            // can start spill work immediately if native permits run out.
-            let mut spill = Vec::new();
+            // Use ready HTTP capacity first. If HTTP cannot take the remaining
+            // work, other transports take calls from this same queue, one per slot.
             if ready.iter().any(OpenRequestHandle::supports_batch) {
-                if self.config.batch_throughput_scoring {
-                    (ready, spill) = std::mem::take(&mut ready)
-                        .into_iter()
-                        .partition(OpenRequestHandle::supports_batch);
-                } else {
-                    ready.retain(OpenRequestHandle::supports_batch);
-                }
+                ready.retain(OpenRequestHandle::supports_batch);
             }
             let dispatched = !ready.is_empty();
-            for cohort in [std::mem::take(&mut ready), spill] {
-                if cohort.is_empty() || pending.is_empty() {
-                    continue;
-                }
-                let lengths = if self.config.batch_throughput_scoring && cohort.len() == 1 {
-                    vec![pending.len()]
-                } else {
-                    weighted_batch_lengths(
-                        pending.len(),
-                        cohort.iter().map(|handle| {
-                            if self.config.batch_throughput_scoring {
-                                handle.estimated_batch_throughput(pending.len())
-                            } else {
-                                handle.batch_capacity()
-                            }
-                        }),
-                    )
-                };
-                for (mut handle, mut remaining) in cohort.into_iter().zip(lengths) {
+            if dispatched {
+                let lengths = weighted_batch_lengths(
+                    pending.len(),
+                    ready.iter().map(OpenRequestHandle::batch_capacity),
+                );
+                for (mut handle, mut remaining) in ready.drain(..).zip(lengths) {
                     let rpc = handle.clone_connection();
                     while remaining > 0 {
                         let count = handle.reserve_batch_size(remaining);
@@ -354,12 +337,7 @@ impl App {
                         }
                         remaining -= indices.len();
                         let requests = indices.iter().map(|&i| calls[i].request.clone()).collect();
-                        running.push(send_packet(
-                            handle,
-                            indices,
-                            requests,
-                            self.config.batch_throughput_scoring,
-                        ));
+                        running.push(send_packet(handle, indices, requests));
                         if remaining == 0 {
                             break;
                         }

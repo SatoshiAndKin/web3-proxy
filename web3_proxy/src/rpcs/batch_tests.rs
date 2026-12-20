@@ -1749,69 +1749,6 @@ async fn batch_thousands_of_calls_keep_packet_throughput_after_failure() {
 }
 
 #[tokio::test]
-async fn large_batch_allocates_more_calls_to_the_backend_with_higher_item_throughput() {
-    super::test_support::with_cleanup(async {
-        let mut fast = Harness::named("fast", 8, 8).await;
-        let mut slow = Harness::named("slow", 8, 8).await;
-        Arc::get_mut(&mut fast.app)
-            .unwrap()
-            .config
-            .batch_throughput_scoring = true;
-        add_backend(&fast.app, vec![fast.rpc.clone(), slow.rpc.clone()]);
-        fast.rpc
-            .batch_throughput
-            .observe(8, 8, Duration::from_millis(2));
-        slow.rpc
-            .batch_throughput
-            .observe(8, 8, Duration::from_millis(8));
-
-        let task = fast.start(12);
-        let (fast_packet, slow_packet) = tokio::join!(fast.next(), slow.next());
-        assert_eq!(packet_params(&fast_packet).len(), 8);
-        assert_eq!(packet_params(&slow_packet).len(), 2);
-        fast_packet.succeed();
-        slow_packet.succeed();
-
-        let remainder = fast.next().await;
-        assert_eq!(packet_params(&remainder).len(), 2);
-        remainder.succeed();
-        assert_answers(task.await.unwrap(), 12);
-        assert!(fast.rpc.batch_throughput.time_per_item(2).is_some());
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn batch_throughput_only_spills_work_after_native_capacity_is_reserved() {
-    super::test_support::with_cleanup(async {
-        let mut http = Harness::new(2, 2).await;
-        let mut ws = WebSocketHarness::new(2).await;
-        Arc::get_mut(&mut http.app)
-            .unwrap()
-            .config
-            .batch_throughput_scoring = true;
-        add_backend(&http.app, vec![http.rpc.clone(), ws.rpc.clone()]);
-
-        let task = http.start(6);
-        let first = http.next().await;
-        let second = http.next().await;
-        // The two remaining calls can start while both HTTP permits are held.
-        let spill_one = ws.next().await;
-        let spill_two = ws.next().await;
-        assert_eq!(packet_params(&first).len(), 2);
-        assert_eq!(packet_params(&second).len(), 2);
-        first.succeed();
-        second.succeed();
-        spill_one.succeed();
-        spill_two.succeed();
-        assert_answers(task.await.unwrap(), 6);
-        assert_eq!(http.rpc.backend_batch_requests.load(Ordering::Relaxed), 2);
-        ws.completed(2);
-    })
-    .await;
-}
-
-#[tokio::test]
 async fn batch_block_hash_validation_is_bounded_concurrent_and_reused() {
     super::test_support::with_cleanup(async {
         let mut h = Harness::new(128, 64).await;

@@ -1,5 +1,4 @@
 // TODO: all pub, or export useful things here instead?
-mod batch_throughput;
 pub mod blockchain;
 pub mod consensus;
 mod fastest;
