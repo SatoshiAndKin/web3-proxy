@@ -30,6 +30,25 @@ class ReplayReportTests(unittest.TestCase):
         self.assertEqual(summary["candidate"]["rotations_ahead"], 0)
         self.assertEqual(summary["control"]["unsent_logical_calls"], 24)
 
+    def test_flags_apparent_win_in_a_less_contended_window(self):
+        record = self.record()
+        for trial in record["trials"]:
+            trial["host"] = {"busy_pct": 70, "psi_some_pct": 5, "runnable_median": 52}
+        candidate = record["trials"][1]
+        candidate["host"].update(psi_some_pct=1, runnable_median=34)
+        for report in candidate["reports"].values():
+            report["elapsed_seconds"] = 28
+        summary = compare.summarize(record)["candidate"]
+        self.assertGreater(summary["vs_control_by_rotation_pct"][0], 0)
+        self.assertEqual(summary["host_pair_limits"][0], ["psi_some_pct", "runnable_median"])
+        self.assertEqual(summary["comparable_rotations"], 5)
+        self.assertLess(summary["comparable_matched_median_pct"], 0)
+
+    def test_older_record_has_no_host_comparable_rotations(self):
+        summary = compare.summarize(self.record())["candidate"]
+        self.assertEqual(summary["comparable_rotations"], 0)
+        self.assertIsNone(summary["comparable_matched_median_pct"])
+
     def test_requires_all_rotations_and_equal_offers(self):
         record = self.record()
         record["trials"].pop()
