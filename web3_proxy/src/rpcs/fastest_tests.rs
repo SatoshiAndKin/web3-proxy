@@ -268,6 +268,62 @@ async fn best_retries_internal_error() {
 }
 
 #[tokio::test]
+async fn best_retries_a_large_error_before_streaming_a_success() {
+    super::test_support::with_cleanup(async {
+        let mut fleet = Fleet::configured(
+            2,
+            2,
+            AppConfig {
+                stream_large_http_responses: true,
+                ..AppConfig::default()
+            },
+        )
+        .await;
+        let (port, _frontend) = fleet.frontend().await;
+        let client = super::test_support::spawn(async move {
+            reqwest::Client::new()
+                .post(format!("http://127.0.0.1:{port}/"))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(r#"{"jsonrpc":"2.0","id":"caller-id","method":"eth_gasPrice","params":[]}"#)
+                .send()
+                .await
+                .unwrap()
+        });
+
+        let first = fleet.nodes[0].next().await;
+        let id = first.body["id"].clone();
+        first.respond(json!({
+            "jsonrpc":"2.0", "id":id,
+            "error":{"code":-32603,"message":"Internal error","data":"x".repeat(140_000)},
+        }));
+        let second = fleet.nodes[1].next().await;
+        assert!(
+            !client.is_finished(),
+            "classified error must not commit headers"
+        );
+        let expected = "0".repeat(140_000);
+        succeed(second, json!(&expected));
+
+        let reply = timeout(Duration::from_secs(2), client)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.status(), reqwest::StatusCode::OK);
+        let size = reply.content_length().unwrap();
+        let bytes = reply.bytes().await.unwrap();
+        assert_eq!(bytes.len() as u64, size);
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            answer,
+            json!({"jsonrpc":"2.0","id":"caller-id","result":expected})
+        );
+        assert_eq!(fleet.counts(), [1, 1]);
+        fleet.idle();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn best_retries_wrong_id_before_recording_success() {
     super::test_support::with_cleanup(async {
         let mut fleet = Fleet::new(2, 2).await;

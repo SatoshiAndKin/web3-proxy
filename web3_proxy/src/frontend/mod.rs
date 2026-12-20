@@ -7,6 +7,7 @@
 pub mod errors;
 mod request_body;
 pub mod request_id;
+mod response_stream;
 pub mod rpc_proxy_http;
 pub mod rpc_proxy_ws;
 pub mod status;

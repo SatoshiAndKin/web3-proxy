@@ -39,6 +39,16 @@ measure compression CPU cost and the full request latency on their actual worklo
 
 HTTP backend responses are read completely into memory before the proxy accepts or returns them. This includes responses larger than 128 KiB. The proxy validates the JSON-RPC envelope and decoded response ID before recording a successful latency sample. The backend permit stays held through the body read and validation. Large replies therefore use memory proportional to their complete size; an incomplete or stalled body cannot become a client response.
 
+Set `app.stream_large_http_responses = true` at startup to send a fully
+validated success reply larger than 64 KiB to an HTTP client in bounded chunks.
+This supports single calls and all-success batches from HTTP, IPC, or WebSocket
+backends. The response retains its exact content length, IDs, and item order.
+The proxy buffers and validates complete upstream replies and applies retry
+rules before it starts the HTTP body. The chunked encoder avoids allocating a
+second full wire body. Eight encoder slots are available per process. When all
+slots are busy, the proxy uses the buffered response path. The option defaults
+to false.
+
 Use `/fastest` for HTTP or WebSocket tests that should race multiple fast nodes. Set `app.fastest_rpcs` in the TOML config (default `2`). Fastest uses the same latency tiers, then load-weighted latency within each tier. It starts requests on the best available synced nodes. With one synced node, it sends one request. With three synced nodes and a count of two, it selects the top two. Set the count to `1` for one node, or `0` for all synced eligible nodes.
 
 Fastest returns the first complete valid result, including `null` or an execution revert. A transport failure, malformed response, or other RPC error does not beat a valid response. Fastest fills failed attempt slots from the remaining eligible nodes, within the original deadline. The count limits concurrent attempts, not the total number of retries. It cancels losing attempts and releases their request slots. Requests that already entered transport still count as backend attempts.

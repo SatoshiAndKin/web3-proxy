@@ -14,6 +14,7 @@ struct BatchCall {
     request: Arc<ValidatedRequest>,
     response: Option<ParsedResponse>,
     last_error: Option<Arc<Web3ProxyError>>,
+    count_response_bytes: bool,
     // A method/history error exhausts this backend for this call. Transient
     // errors use the backend's shared cooldown and can recover after it ends.
     exhausted: HashSet<String>,
@@ -42,11 +43,14 @@ impl BatchCall {
             state.user_error_response =
                 !state.error_response && matches!(response.payload, ResponsePayload::Error { .. });
         }
-        self.request.set_response(
+        let response_bytes = if self.count_response_bytes && response.result().is_some() {
+            crate::jsonrpc::response::encoded_size(&response)
+        } else {
             sonic_rs::to_string(&response)
                 .expect("response serializes")
-                .len() as u64,
-        );
+                .len() as u64
+        };
+        self.request.set_response(response_bytes);
         self.response = Some(response);
     }
 }
@@ -167,6 +171,7 @@ impl App {
                 request,
                 response: None,
                 last_error: None,
+                count_response_bytes: self.config.stream_large_http_responses,
                 exhausted: HashSet::new(),
             })
             .collect::<Vec<_>>();

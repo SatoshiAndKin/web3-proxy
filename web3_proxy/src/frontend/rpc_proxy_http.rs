@@ -8,7 +8,7 @@ use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::State;
 use axum::http::{header, HeaderMap};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::Extension;
 use axum_macros::debug_handler;
 use itertools::Itertools;
@@ -110,7 +110,11 @@ async fn proxy(
             Box::new(error.into_response_with_id(first_id, None::<RequestForError>))
         })?;
 
-    let mut response = (status_code, response).into_response();
+    let mut response = super::response_stream::into_http_response(
+        status_code,
+        response,
+        app.config.stream_large_http_responses,
+    );
     let mut backup_used = false;
     let rpcs = rpcs
         .into_iter()

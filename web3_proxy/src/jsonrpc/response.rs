@@ -17,6 +17,30 @@ where
     (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
+/// Count the exact wire bytes without building another copy of a response.
+pub(crate) fn encoded_size(value: &impl Serialize) -> u64 {
+    use std::io::{self, Write};
+
+    #[derive(Default)]
+    struct Counter(u64);
+
+    impl Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len() as u64;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = Counter::default();
+    sonic_rs::to_writer(sonic_rs::writer::BufferedWriter::new(&mut counter), value)
+        .expect("JSON response values must serialize");
+    counter.0
+}
+
 /// A JSON-RPC result or error without a request ID.
 #[derive(Clone, Debug)]
 pub enum ResponseData<T> {
