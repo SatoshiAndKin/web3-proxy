@@ -380,6 +380,14 @@ impl BackendRequest {
         .context("pubsub query pool is not connected")?;
         let query = pool.query_weighted(requests.len());
         let client = query.client();
+        // Reuse the first call's sample to correlate all three stages.
+        let sample = self
+            .rpc
+            .ipc_native_batches
+            .then_some(self.web3_request.perf_sample)
+            .flatten();
+        let backend = &self.rpc.name;
+        let mut encoding = crate::perf::Stage::new(sample, "ipc_batch_encode", backend);
         let mut positions = hashbrown::HashMap::with_capacity(requests.len());
         let mut calls = Vec::with_capacity(requests.len());
         for (index, item) in requests.iter().enumerate() {
@@ -398,11 +406,17 @@ impl BackendRequest {
                     .map_err(anyhow::Error::from)?,
             );
         }
+        encoding.finish();
+        drop(encoding);
         let frontend = client
             .pubsub_frontend()
             .context("IPC pubsub service is not connected")?;
         self.record_batch(requests);
+        let mut exchange = crate::perf::Stage::new(sample, "ipc_batch_exchange", backend);
         let replies = frontend.send_wire_batch(calls).await?;
+        exchange.finish();
+        drop(exchange);
+        let mut decoding = crate::perf::Stage::new(sample, "ipc_batch_decode", backend);
         let mut ordered: Vec<Option<ParsedResponse>> = (0..requests.len()).map(|_| None).collect();
         for reply in replies {
             let index = positions
@@ -427,13 +441,15 @@ impl BackendRequest {
             };
             ordered[index] = Some(parsed);
         }
-        ordered
+        let responses = ordered
             .into_iter()
             .map(|item| {
                 item.context("missing pubsub batch reply")
                     .map_err(Into::into)
             })
-            .collect()
+            .collect::<Web3ProxyResult<Vec<_>>>()?;
+        decoding.finish();
+        Ok(responses)
     }
 
     fn check_batch_responses(
@@ -472,8 +488,7 @@ impl BackendRequest {
             let mut timing =
                 crate::perf::Stage::new(sample, "batch_peak_ewma_enqueue", &self.rpc.name);
             self.rpc
-                .peak_latency
-                .as_ref()
+                .peak_latency_for(true)
                 .unwrap()
                 .report_at(completed_at.duration_since(started_at), completed_at);
             timing.finish();
@@ -586,8 +601,7 @@ impl BackendRequest {
             );
             if report_peak {
                 self.rpc
-                    .peak_latency
-                    .as_ref()
+                    .peak_latency_for(self.web3_request.batch_item)
                     .unwrap()
                     .report_at(latency, completed_at);
             }

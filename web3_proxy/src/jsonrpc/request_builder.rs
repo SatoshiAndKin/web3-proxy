@@ -144,6 +144,9 @@ pub struct ValidatedRequest {
 
     pub proxy_mode: ProxyMode,
 
+    /// This request came from a client JSON-RPC array, even if sent alone.
+    pub(crate) batch_item: bool,
+
     /// Internal sampled timing identity. Never taken from client input.
     pub perf_sample: Option<std::num::NonZeroU64>,
 
@@ -231,6 +234,7 @@ impl ValidatedRequest {
         request_id: Option<String>,
         proxy_mode: ProxyMode,
         start_instant: Instant,
+        batch_item: bool,
     ) -> Web3ProxyResult<Arc<Self>> {
         let connect_timeout = Duration::from_secs(10);
         let expire_timeout = max_wait
@@ -267,6 +271,7 @@ impl ValidatedRequest {
             head_block: head_block.clone(),
             inner: request,
             proxy_mode,
+            batch_item,
             perf_sample,
             start_instant,
             request_id,
@@ -284,38 +289,38 @@ impl ValidatedRequest {
         head_block: Option<BlockHeader>,
         request_id: Option<String>,
     ) -> Web3ProxyResult<Arc<Self>> {
-        Self::new_with_app_at(
-            app,
-            proxy_mode,
+        Self::new_with_options(
+            Some(app),
+            app.config.chain_id,
+            head_block,
             max_wait,
             request,
-            head_block,
             request_id,
+            proxy_mode,
             Instant::now(),
+            false,
         )
         .await
     }
 
-    pub(crate) async fn new_with_app_at(
+    pub(crate) async fn new_batch_item(
         app: &App,
         proxy_mode: ProxyMode,
-        max_wait: Option<Duration>,
-        request: RequestOrMethod,
+        request: SingleRequest,
         head_block: Option<BlockHeader>,
         request_id: Option<String>,
         started_at: Instant,
     ) -> Web3ProxyResult<Arc<Self>> {
-        let chain_id = app.config.chain_id;
-
         Self::new_with_options(
             Some(app),
-            chain_id,
+            app.config.chain_id,
             head_block,
-            max_wait,
-            request,
+            None,
+            request.into(),
             request_id,
             proxy_mode,
             started_at,
+            true,
         )
         .await
     }
@@ -352,6 +357,7 @@ impl ValidatedRequest {
                 None,
                 ProxyMode::Best,
                 Instant::now(),
+                false,
             )
             .await
         }
