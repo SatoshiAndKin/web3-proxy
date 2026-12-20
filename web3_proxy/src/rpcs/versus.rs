@@ -111,7 +111,7 @@ impl Web3Rpcs {
         // Capture membership once. A later ranking update can remove candidates,
         // but it cannot add a new node to this comparison.
         let candidates = self.rpcs_for_request(request)?;
-        let backup = candidates.prefer_backup(&HashSet::new(), None, None);
+        let backup = candidates.prefer_backup(&HashSet::new());
         let selected: Vec<_> = candidates
             .connections()
             .into_iter()

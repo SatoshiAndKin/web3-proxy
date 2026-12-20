@@ -140,16 +140,15 @@ impl BlockHydrationCoordinator {
             return false;
         };
         pool.rpcs_for_request(&request).is_ok_and(|candidates| {
-            candidates
-                .connections()
-                .iter()
-                .any(|node| std::ptr::eq(node.as_ref(), rpc))
-                && candidates.can_use(
-                    rpc,
-                    &race.failed,
-                    race.attempts.values().next().map(|(backup, _)| *backup),
-                    None,
-                )
+            let nodes = candidates.connections();
+            nodes.iter().any(|node| std::ptr::eq(node.as_ref(), rpc))
+                && !race.failed.contains(&rpc.name)
+                && race.attempts.values().all(|(backup, _)| *backup)
+                && !nodes.iter().any(|node| {
+                    !node.backup
+                        && !race.failed.contains(&node.name)
+                        && node.can_submit(&request, false)
+                })
                 && rpc.can_submit(&request, false)
         })
     }

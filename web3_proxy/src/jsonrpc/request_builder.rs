@@ -228,7 +228,7 @@ impl ValidatedRequest {
     async fn new_with_options(
         app: Option<&App>,
         chain_id: u64,
-        head_block: Option<BlockHeader>,
+        mut head_block: Option<BlockHeader>,
         max_wait: Option<Duration>,
         mut request: RequestOrMethod,
         request_id: Option<String>,
@@ -249,12 +249,16 @@ impl ValidatedRequest {
         let request_blocks = if head_block.is_none() {
             RequestBlocks::None
         } else {
-            // TODO: wait for a future block if one is requested and update head_block too.
             match &mut request {
                 RequestOrMethod::Request(x) => {
                     tokio::time::timeout_at(
                         start_instant + expire_timeout,
-                        RequestBlocks::new(x, head_block.as_ref(), app),
+                        RequestBlocks::for_routing(
+                            x,
+                            &mut head_block,
+                            app,
+                            start_instant + connect_timeout,
+                        ),
                     )
                     .await??
                 }
