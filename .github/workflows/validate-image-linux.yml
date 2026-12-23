@@ -39,7 +39,7 @@ jobs:
         id: apt
         run: python3 -m docker.select_apt_snapshot
       - name: Check APT and image reuse helpers
-        run: python3 -m unittest discover -s docker/tests -v
+        run: python3 -m unittest discover -f -s docker/tests -v
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         id: buildx
       - name: Restore Cargo build caches
