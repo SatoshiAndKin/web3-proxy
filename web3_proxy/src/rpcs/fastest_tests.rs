@@ -1103,7 +1103,8 @@ async fn fastest_existing_websocket_uses_reloaded_count() {
             let before = fleet.counts();
             let provider = provider.clone();
             let task = super::test_support::spawn(async move {
-                let params = serde_json::value::RawValue::from_string("[]".into()).unwrap();
+                let params =
+                    alloy::rpc::json_rpc::codec::RawValue::from_string("[]".into()).unwrap();
                 provider
                     .raw_request_dyn("eth_gasPrice".into(), &params)
                     .await

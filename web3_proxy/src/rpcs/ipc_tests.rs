@@ -272,7 +272,7 @@ async fn ipc_subscribes_and_reconnects_after_the_socket_is_replaced() {
                 .unwrap(),
             Some(B256::repeat_byte(0x44))
         );
-        let params = serde_json::value::RawValue::from_string("[]".into()).unwrap();
+        let params = alloy::rpc::json_rpc::codec::RawValue::from_string("[]".into()).unwrap();
         let reply = timeout(
             Duration::from_secs(5),
             provider.raw_request_dyn("eth_chainId".into(), &params),

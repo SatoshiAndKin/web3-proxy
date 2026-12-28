@@ -407,8 +407,9 @@ impl BackendRequest {
                 .jsonrpc_request()
                 .context("batch item lacks JSON-RPC data")?;
             let encoded_params = sonic_rs::to_string(&request.params)?;
-            let params: &serde_json::value::RawValue =
-                serde_json::from_str(&encoded_params).map_err(anyhow::Error::from)?;
+            let params: &alloy::rpc::json_rpc::codec::RawValue =
+                alloy::rpc::json_rpc::codec::from_str(&encoded_params)
+                    .map_err(anyhow::Error::from)?;
             let id = client.next_id();
             positions.insert(id.clone(), index);
             calls.push(
@@ -514,8 +515,8 @@ impl BackendRequest {
         let method = self.web3_request.inner.method();
         let params = self.web3_request.inner.params();
         let params = sonic_rs::to_string(params)?;
-        let params =
-            serde_json::value::RawValue::from_string(params).map_err(anyhow::Error::from)?;
+        let params = alloy::rpc::json_rpc::codec::RawValue::from_string(params)
+            .map_err(anyhow::Error::from)?;
 
         let response = match provider
             .raw_request_dyn(method.to_string().into(), &params)
