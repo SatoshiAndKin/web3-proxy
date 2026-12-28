@@ -48,7 +48,7 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 [[package]]
 name = "alloy"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-consensus",
  "alloy-contract",
@@ -87,7 +87,7 @@ dependencies = [
 [[package]]
 name = "alloy-consensus"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -113,7 +113,7 @@ dependencies = [
 [[package]]
 name = "alloy-consensus-any"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -126,7 +126,7 @@ dependencies = [
 [[package]]
 name = "alloy-contract"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
@@ -245,7 +245,7 @@ dependencies = [
 [[package]]
 name = "alloy-eips"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-eip2124",
  "alloy-eip2930",
@@ -270,7 +270,7 @@ dependencies = [
 [[package]]
 name = "alloy-ens"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-contract",
  "alloy-primitives",
@@ -283,7 +283,7 @@ dependencies = [
 [[package]]
 name = "alloy-genesis"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -322,7 +322,7 @@ dependencies = [
 [[package]]
 name = "alloy-json-rpc"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -336,7 +336,7 @@ dependencies = [
 [[package]]
 name = "alloy-network"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-consensus",
  "alloy-consensus-any",
@@ -361,7 +361,7 @@ dependencies = [
 [[package]]
 name = "alloy-network-primitives"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -373,7 +373,7 @@ dependencies = [
 [[package]]
 name = "alloy-node-bindings"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-genesis",
  "alloy-hardforks",
@@ -423,7 +423,7 @@ dependencies = [
 [[package]]
 name = "alloy-provider"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
@@ -468,7 +468,7 @@ dependencies = [
 [[package]]
 name = "alloy-pubsub"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-json-rpc",
  "alloy-primitives",
@@ -511,7 +511,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-client"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-json-rpc",
  "alloy-primitives",
@@ -536,7 +536,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-beacon",
@@ -549,7 +549,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-anvil"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-eth",
@@ -560,7 +560,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-any"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-consensus-any",
  "alloy-network-primitives",
@@ -574,7 +574,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-beacon"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -593,7 +593,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-engine"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -612,7 +612,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-eth"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-consensus",
  "alloy-consensus-any",
@@ -633,7 +633,7 @@ dependencies = [
 [[package]]
 name = "alloy-serde"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-primitives",
  "serde",
@@ -643,7 +643,7 @@ dependencies = [
 [[package]]
 name = "alloy-signer"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-primitives",
  "async-trait",
@@ -657,7 +657,7 @@ dependencies = [
 [[package]]
 name = "alloy-signer-local"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-consensus",
  "alloy-network",
@@ -742,7 +742,7 @@ dependencies = [
 [[package]]
 name = "alloy-transport"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-json-rpc",
  "auto_impl",
@@ -764,7 +764,7 @@ dependencies = [
 [[package]]
 name = "alloy-transport-http"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-json-rpc",
  "alloy-transport",
@@ -779,7 +779,7 @@ dependencies = [
 [[package]]
 name = "alloy-transport-ipc"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-json-rpc",
  "alloy-pubsub",
@@ -799,7 +799,7 @@ dependencies = [
 [[package]]
 name = "alloy-transport-ws"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "alloy-pubsub",
  "alloy-transport",
@@ -833,7 +833,7 @@ dependencies = [
 [[package]]
 name = "alloy-tx-macros"
 version = "2.5.0"
-source = "git+https://github.com/SatoshiAndKin/alloy?rev=135f7488e3492ab68d9335816d021329db148f4b#135f7488e3492ab68d9335816d021329db148f4b"
+source = "git+https://github.com/SatoshiAndKin/alloy?rev=e759cdf117668650dd338a0b4da4e9c1f52a16f3#e759cdf117668650dd338a0b4da4e9c1f52a16f3"
 dependencies = [
  "darling 0.23.0",
  "proc-macro2",
@@ -2567,9 +2567,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi 5.3.0",
  "wasip2",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -4674,14 +4676,14 @@ checksum = "663ba70707f96e871406fe10d68128412e619b06d1d47cb91c3a4c6501176240"
 [[package]]
 name = "reqwest"
 version = "0.13.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
+source = "git+https://github.com/SatoshiAndKin/reqwest.git?rev=b5628aab0d0a7138dda27813edca292837df748c#b5628aab0d0a7138dda27813edca292837df748c"
 dependencies = [
  "base64 0.23.1",
  "bytes",
  "futures-channel",
  "futures-core",
  "futures-util",
+ "getrandom 0.3.4",
  "http",
  "http-body",
  "http-body-util",
@@ -4697,7 +4699,7 @@ dependencies = [
  "rustls-pki-types",
  "rustls-platform-verifier",
  "serde",
- "serde_json",
+ "sonic-rs",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -5468,9 +5470,9 @@ dependencies = [
 
 [[package]]
 name = "sonic-rs"
-version = "0.5.11"
+version = "0.5.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1cd78ade69b3f8bb19338beb2f436f7fa85b9bd6330eb0962a1f4b8491515fc"
+checksum = "79a57e1ba7bd7c1b0f0901130b9a331669153e3fb16e4124a5cb2da7a36ad74d"
 dependencies = [
  "ahash",
  "bumpalo",
@@ -5669,7 +5671,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

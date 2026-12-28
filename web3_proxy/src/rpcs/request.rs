@@ -308,11 +308,7 @@ impl BackendRequest {
                 .jsonrpc_request()
                 .context("there should always be a request here")?;
 
-            let body = sonic_rs::to_vec(request)?;
-            let mut request_builder = client
-                .post(url)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body);
+            let mut request_builder = client.post(url).json(request);
             if request.method == "eth_sendRawTransaction" {
                 if let Some(ref request_id) = self.web3_request.request_id {
                     let mut headers = reqwest::header::HeaderMap::with_capacity(1);
@@ -334,8 +330,7 @@ impl BackendRequest {
 
             let response = response.error_for_status()?;
 
-            let bytes = response.bytes().await?;
-            let response: ParsedResponse<R> = sonic_rs::from_slice(&bytes)?;
+            let response: ParsedResponse<R> = response.json().await?;
             Ok(response.into())
         } else if let Some(pool) = self.rpc.ws_query_pool.load_full() {
             let query = pool.query();
@@ -952,19 +947,12 @@ impl OpenRequestHandle {
                     call
                 })
                 .collect::<Vec<_>>();
-            let body = sonic_rs::to_vec(&packet)?;
             request.record_batch(requests);
-            let response = client
-                .post(url)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body)
-                .send()
-                .await?;
+            let response = client.post(url).json(&packet).send().await?;
             if response.status() == StatusCode::TOO_MANY_REQUESTS {
                 request.rate_limit_for(Duration::from_secs(1));
             }
-            let bytes = response.error_for_status()?.bytes().await?;
-            let responses: Vec<ParsedResponse> = sonic_rs::from_slice(&bytes)?;
+            let responses: Vec<ParsedResponse> = response.error_for_status()?.json().await?;
             let mut matched: Vec<Option<ParsedResponse>> =
                 (0..requests.len()).map(|_| None).collect();
             for response in responses {
