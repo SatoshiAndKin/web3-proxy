@@ -21,8 +21,8 @@ dotenvy = "0.15.7"
 jiff = { version = "0.2.43", default-features = false, features = ["serde", "std"] }
 mimalloc = { version = "0.1.52", optional = true }
 prettytable = { version = "0.10.0", default-features = false }
-serde = { version = "1.0.229", default-features = false, features = ["std"] }
-serde_json = { version = "1.0.154", features = ["raw_value", "arbitrary_precision"] }
+serde = { version = "1.0.230", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.157", features = ["raw_value", "arbitrary_precision"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
