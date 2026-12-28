@@ -16,6 +16,8 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import host_pressure
+
 PROFILES = {"singles": 601, "batches": 617}
 STATUS_TIMEOUT_SECONDS = 4
 BACKEND_FIELDS = ("web3_clientVersion", "total_requests", "backend_batch_requests",
@@ -115,16 +117,6 @@ def counter_deltas(before, after):
     return backends
 
 
-def cpu():
-    return [int(stat) for stat in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
-
-
-def busy(before, after):
-    delta = [later - earlier for earlier, later in zip(before, after, strict=True)]
-    require(sum(delta) > 0, "host CPU counters did not advance")
-    return 100 * (1 - (delta[3] + delta[4]) / sum(delta))
-
-
 def client_command(args, manifest, group):
     command = [str(args.client), "--corpus", str(args.corpus), "--oracle", str(args.oracle),
                "--block", manifest["block"]]
@@ -133,7 +125,7 @@ def client_command(args, manifest, group):
     return command
 
 
-def clients(args, manifest, arm, seconds=None):
+def clients(args, manifest, arm, seconds=None, host=None):
     timed = seconds is not None
     start = time.time_ns() + 5_000_000_000
     processes = {}
@@ -149,21 +141,30 @@ def clients(args, manifest, arm, seconds=None):
             processes[group] = subprocess.Popen(
                 command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 env=dict(os.environ, GOMAXPROCS="4"))
-        result = {}
-        for group, process in processes.items():
-            output, _ = process.communicate(timeout=max(0.1, expires - time.monotonic()))
-            require(process.returncode == 0, f"replay client failed for {group}")
-            result[group] = json.loads(output)
-            validate_report(result[group])
-            if timed:
-                require(result[group]["started_at_unix_ns"] == start,
-                        "client missed the shared start")
-        return result
+        if host is not None:
+            time.sleep(max(0, (start - time.time_ns()) / 1_000_000_000))
+            with host_pressure.measure() as measurement:
+                result = collect_clients(processes, expires, start)
+            host.update(measurement)
+            return result
+        return collect_clients(processes, expires, start if timed else None)
     finally:
         for process in processes.values():
             if process.poll() is None:
                 process.kill()
             process.communicate()
+
+
+def collect_clients(processes, expires, start):
+    result = {}
+    for group, process in processes.items():
+        output, _ = process.communicate(timeout=max(0.1, expires - time.monotonic()))
+        require(process.returncode == 0, f"replay client failed for {group}")
+        result[group] = json.loads(output)
+        validate_report(result[group])
+        if start is not None:
+            require(result[group]["started_at_unix_ns"] == start, "client missed the shared start")
+    return result
 
 
 def validate_report(report):
@@ -208,9 +209,9 @@ def run(args, manifest, hashes):
     require(all(status["head"] >= block for status in initial.values()),
             "canary head is below the pinned block")
 
-    headroom_start = cpu()
+    headroom_start = host_pressure.cpu()
     time.sleep(10)
-    require(busy(headroom_start, cpu()) <= 85, "load guard needs at least 15% idle host CPU")
+    require(host_pressure.busy(headroom_start, host_pressure.cpu()) <= 85, "load guard needs at least 15% idle host CPU")
     old_umask = os.umask(0o077)
     try:
         args.output.mkdir()
@@ -230,14 +231,13 @@ def run(args, manifest, hashes):
                             "backend version changed before warmup")
                     clients(args, manifest, arm, seconds=8)
                     sample_start = snapshot(arm, manifest["backends"])
-                    counter_start = cpu()
-                    reports = clients(args, manifest, arm, seconds=30)
-                    host_busy = busy(counter_start, cpu())
+                    host = {}
+                    reports = clients(args, manifest, arm, seconds=30, host=host)
                     sample_end = snapshot(arm, manifest["backends"])
                     deltas = counter_deltas(sample_start, sample_end)
                     counter_deltas(warmup_start, sample_end)
                     record["trials"].append(
-                        {"rotation": index, "arm": name, "host_busy_pct": host_busy,
+                        {"rotation": index, "arm": name, "host_busy_pct": host["busy_pct"], "host": host,
                          "backends": deltas, "reports": reports})
                     print(f"completed rotation {index + 1}: {name}", flush=True)
                     save(record, args.output)
@@ -287,18 +287,25 @@ def summarize(record):
         rows[trial["arm"]].append({
             "seconds": elapsed, "completed": completed, "rpc_s": completed / elapsed,
             "unsent": sum(report["dropped_items"] for report in reports.values()),
-            "host_busy_pct": trial["host_busy_pct"], "batch_p95_ms": reports["batches"]["p95_ms"],
+            "host_busy_pct": trial["host_busy_pct"], "host": trial.get("host"),
+            "batch_p95_ms": reports["batches"]["p95_ms"],
             "batch_p99_ms": reports["batches"]["p99_ms"],
         })
     summary = {}
     for name, arm in rows.items():
         changes = [100 * (trial["rpc_s"] / control["rpc_s"] - 1)
                    for trial, control in zip(arm, rows["control"], strict=True)]
+        limits = [host_pressure.pair_limits(control["host"], trial["host"])
+                  for trial, control in zip(arm, rows["control"], strict=True)]
+        comparable = [change for change, reasons in zip(changes, limits, strict=True) if not reasons]
         summary[name] = {
             "completed_rpc_per_s": sum(trial["completed"] for trial in arm) /
             sum(trial["seconds"] for trial in arm),
             "vs_control_by_rotation_pct": changes,
             "matched_median_pct": statistics.median(changes),
+            "host_pair_limits": limits,
+            "comparable_rotations": len(comparable),
+            "comparable_matched_median_pct": statistics.median(comparable) if comparable else None,
             "rotations_ahead": sum(change > 0 for change in changes),
             "median_batch_p95_ms": statistics.median(trial["batch_p95_ms"] for trial in arm),
             "median_batch_p99_ms": statistics.median(trial["batch_p99_ms"] for trial in arm),
@@ -331,6 +338,10 @@ def main():
             print(f"{name:20} {arm['completed_rpc_per_s']:10,.1f} RPC/s   "
                   f"{arm['matched_median_pct']:+.2f}% matched median   "
                   f"batch p95/p99 {arm['median_batch_p95_ms']:.1f}/{arm['median_batch_p99_ms']:.1f} ms")
+            if name != "control":
+                print(f"  host-comparable rotations: {arm['comparable_rotations']}/{len(arm['rotations'])}")
+                if arm["comparable_matched_median_pct"] is not None:
+                    print(f"  comparable matched median: {arm['comparable_matched_median_pct']:+.2f}%")
         return
 
     args.client = args.client.resolve()
