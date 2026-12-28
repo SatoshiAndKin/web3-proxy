@@ -300,6 +300,20 @@ Compare 3 RPCs:
 web3_proxy_cli health_compass https://eth.llamarpc.com https://eth-ski.llamarpc.com https://rpc.ankr.com/eth
 ```
 
+### Local IPC frontend
+
+Set `frontend_ipc_socket = "/run/web3-proxy/query.ipc"` in `[app]` to accept
+native JSON-RPC streams on a Unix socket. Use its absolute path as the RPC
+endpoint in local clients. The listener accepts individual requests, batches
+and subscriptions. It uses the same backend selection as the default HTTP
+and WebSocket routes. It accepts up to 64 connections and 32 in-flight
+requests per connection. Each request has a 32 MiB limit.
+
+The proxy must own the socket directory. Only its owner can write to it.
+The socket has mode `0660`. Use a dedicated directory with a restricted group
+for clients that need access. Keep `frontend_unix_socket` on a different path
+for HTTP clients. These settings are independent of backend `ipc_path` values.
+
 ### Health compass
 
 Health check 3 servers and error if the first one doesn't match the others.

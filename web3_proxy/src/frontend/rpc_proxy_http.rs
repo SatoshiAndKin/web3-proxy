@@ -86,7 +86,7 @@ fn parse_payload(
     sonic_rs::from_slice(&payload).map_err(Web3ProxyError::JsonRequest)
 }
 
-async fn proxy(
+pub(super) async fn proxy(
     app: Arc<App>,
     payload: Result<JsonRpcRequestEnum, Web3ProxyError>,
     proxy_mode: ProxyMode,

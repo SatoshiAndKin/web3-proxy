@@ -13,7 +13,7 @@ use futures_util::TryStreamExt;
 use tokio_util::io::{ReaderStream, StreamReader};
 use tower_http::limit::RequestBodyLimitLayer;
 
-const MAX_HTTP_REQUEST_BODY_SIZE: usize = 32 * 1024 * 1024;
+pub(super) const MAX_HTTP_REQUEST_BODY_SIZE: usize = 32 * 1024 * 1024;
 
 pub(super) fn with_body_limits<S>(router: Router<S>) -> Router<S>
 where

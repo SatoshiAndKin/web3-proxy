@@ -45,9 +45,9 @@ struct WebsocketRpcResponse {
     subscription_start: Option<oneshot::Sender<()>>,
 }
 
-struct SocketResponse {
-    message: Message,
-    subscription_start: Option<oneshot::Sender<()>>,
+pub(super) struct SocketResponse {
+    pub(super) message: Message,
+    pub(super) subscription_start: Option<oneshot::Sender<()>>,
 }
 
 impl From<Message> for SocketResponse {
@@ -259,7 +259,7 @@ async fn websocket_proxy_web3_rpc(
 }
 
 /// websockets support a few more methods than http clients
-async fn handle_socket_payload(
+pub(super) async fn handle_socket_payload(
     app: &Arc<App>,
     proxy_mode: ProxyMode,
     payload: &str,
