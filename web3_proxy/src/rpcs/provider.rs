@@ -377,7 +377,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let params = serde_json::value::RawValue::from_string("[]".into()).unwrap();
+        let params = alloy::rpc::json_rpc::codec::RawValue::from_string("[]".into()).unwrap();
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             provider.raw_request_dyn("eth_getLogs".into(), &params),
@@ -484,7 +484,7 @@ mod hol_tests {
             let slow_pool = pool.clone();
             let slow = test_support::spawn(async move {
                 let query = slow_pool.query();
-                let params = serde_json::value::RawValue::from_string("[0]".into()).unwrap();
+                let params = alloy::rpc::json_rpc::codec::RawValue::from_string("[0]".into()).unwrap();
                 query.raw_request_dyn("eth_call".into(), &params).await.unwrap()
             });
             timeout(Duration::from_secs(2), partial.recv()).await.unwrap().unwrap();
@@ -493,7 +493,7 @@ mod hol_tests {
             timeout(Duration::from_secs(2), async {
                 for value in 1..=8 {
                     let query = pool.query();
-                    let params = serde_json::value::RawValue::from_string(format!("[{value}]")).unwrap();
+                    let params = alloy::rpc::json_rpc::codec::RawValue::from_string(format!("[{value}]")).unwrap();
                     let response = query.raw_request_dyn("eth_call".into(), &params).await.unwrap();
                     assert_eq!(response.get(), value.to_string());
                 }
