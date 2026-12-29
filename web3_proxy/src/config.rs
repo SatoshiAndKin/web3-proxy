@@ -119,6 +119,9 @@ pub struct AppConfig {
     /// Its directory and socket path are owned by this proxy.
     pub frontend_unix_socket: Option<PathBuf>,
 
+    /// Optional Unix listener for native JSON-RPC streams, separate from HTTP.
+    pub frontend_ipc_socket: Option<PathBuf>,
+
     /// optional script to run before shutting the frontend down.
     /// this is useful for keeping load balancers happy.
     pub shutdown_script: Option<String>,

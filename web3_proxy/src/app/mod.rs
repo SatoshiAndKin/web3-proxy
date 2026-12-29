@@ -1286,6 +1286,113 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn frontend_ipc_routes_requests_and_drains_connected_clients() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixStream;
+
+        let dir = tempfile::Builder::new()
+            .prefix("w3p")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let socket = dir.path().join("rpc.ipc");
+        let mut app = app_with_no_backend().await;
+        Arc::get_mut(&mut app).unwrap().config.frontend_ipc_socket = Some(socket.clone());
+        let server = tokio::spawn(crate::frontend::serve(app.clone()));
+        let mut stream = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match UnixStream::connect(&socket).await {
+                    Ok(stream) => break stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        tokio::task::yield_now().await
+                    }
+                    Err(err) => panic!("IPC connection failed: {err}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        stream
+            .write_all(br#"{"jsonrpc":"2.0","id":"first","method":"eth_chain"#)
+            .await
+            .unwrap();
+        stream
+            .write_all(
+                br#"Id","params":[]}{"jsonrpc":"2.0","id":8,"method":"eth_chainId","params":[]}"#,
+            )
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(stream).lines();
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(response["result"], "0x1");
+            ids.push(response["id"].to_string());
+        }
+        ids.sort();
+        assert_eq!(ids, ["\"first\"", "8"]);
+
+        // A batch must enter the normal proxy validation path as one envelope.
+        lines.get_mut().write_all(br#"[{"jsonrpc":"2.0","id":9,"method":"eth_chainId","params":[]},{"jsonrpc":"2.0","id":10,"method":"invalid method","params":[]}]"#).await.unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], 10);
+        assert!(response["error"].is_object());
+
+        for (request, expected) in [
+            (
+                r#"{"jsonrpc":"2.0","id":11,"method":"eth_subscribe","params":["newHeads"]}"#,
+                serde_json::json!("0x1"),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":12,"method":"eth_unsubscribe","params":["0x1"]}"#,
+                serde_json::json!(true),
+            ),
+        ] {
+            lines.get_mut().write_all(request.as_bytes()).await.unwrap();
+            let line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(response["result"], expected);
+        }
+
+        app.frontend_shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!socket.exists());
+        assert!(lines.next_line().await.unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn frontend_rejects_a_shared_http_and_ipc_path() {
+        let mut app = app_with_no_backend().await;
+        let config = &mut Arc::get_mut(&mut app).unwrap().config;
+        config.frontend_ipc_socket = Some("/tmp/unused.ipc".into());
+        config.frontend_unix_socket = config.frontend_ipc_socket.clone();
+        let error = crate::frontend::serve(app.clone()).await.unwrap_err();
+        assert!(error.to_string().contains("distinct Unix socket paths"));
+        app.frontend_shutdown.send_replace(true);
+        app.frontend_tasks.close();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn frontend_serves_same_routes_over_tcp_and_unix() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

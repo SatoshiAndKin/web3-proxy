@@ -5,6 +5,8 @@
 //! There are a lot of things in tower/axum that i should have used instead of implementing here.
 // TODO: these are only public so docs are generated. What's a better way to do this?
 pub mod errors;
+#[cfg(unix)]
+mod ipc;
 mod request_body;
 pub mod request_id;
 pub mod rpc_proxy_http;
@@ -177,8 +179,15 @@ pub async fn serve(app: Arc<App>) -> Web3ProxyResult<()> {
     // The frontend runs behind a trusted proxy. Client IP extraction uses the
     // rightmost address from X-Forwarded-For.
     #[cfg(not(unix))]
-    if app.config.frontend_unix_socket.is_some() {
+    if app.config.frontend_unix_socket.is_some() || app.config.frontend_ipc_socket.is_some() {
         anyhow::bail!("a Unix frontend requires a Unix host");
+    }
+    if app.config.frontend_ipc_socket.is_some()
+        && app.config.frontend_ipc_socket == app.config.frontend_unix_socket
+    {
+        return Err(
+            anyhow::anyhow!("HTTP and IPC listeners require distinct Unix socket paths").into(),
+        );
     }
     let make_service = router.clone().into_make_service();
 
@@ -213,20 +222,24 @@ pub async fn serve(app: Arc<App>) -> Web3ProxyResult<()> {
     let tcp = server.with_graceful_shutdown(shutdown.clone());
     let result = async {
         #[cfg(unix)]
-        if let Some(path) = &app.config.frontend_unix_socket {
+        {
             let unix_server = async {
-                let Some((listener, _socket_path)) =
-                    unix::bind_when_available(path, app.frontend_shutdown.subscribe()).await?
-                else {
-                    return Ok(());
-                };
-                axum::serve(listener, router.into_make_service())
-                    .with_graceful_shutdown(shutdown)
-                    .await
+                if let Some(path) = &app.config.frontend_unix_socket {
+                    let Some((listener, _socket_path)) =
+                        unix::bind_when_available(path, app.frontend_shutdown.subscribe()).await?
+                    else {
+                        return Ok(());
+                    };
+                    axum::serve(listener, router.into_make_service())
+                        .with_graceful_shutdown(shutdown)
+                        .await?;
+                }
+                Ok::<_, std::io::Error>(())
             };
-            tokio::try_join!(async { tcp.await }, unix_server)?;
-            return Ok(());
+            tokio::try_join!(async { tcp.await }, unix_server, ipc::serve(&app))?;
+            Ok::<_, std::io::Error>(())
         }
+        #[cfg(not(unix))]
         tcp.await
     }
     .await
