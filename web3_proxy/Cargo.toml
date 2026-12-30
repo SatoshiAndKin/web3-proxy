@@ -16,7 +16,7 @@ nix = { version = "0.31.3", default-features = false, features = ["resource"] }
 # TODO: regex has several "perf" features that we might want to use
 anyhow = { version = "1.0.104", features = ["backtrace"] }
 # Keep the direct Alloy SDK types on the same release-based IPC transport revision.
-alloy = { version = "2.5.0", git = "https://github.com/SatoshiAndKin/alloy", rev = "135f7488e3492ab68d9335816d021329db148f4b", default-features = false, features = [
+alloy = { version = "2.9.1", git = "https://github.com/SatoshiAndKin/alloy", rev = "1f0fa5c98ffdc32cf9f684cfcbfbe4a5e42dd52a", default-features = false, features = [
     "consensus",
     "eips",
     "json-rpc",
@@ -33,8 +33,8 @@ alloy = { version = "2.5.0", git = "https://github.com/SatoshiAndKin/alloy", rev
     "signer-local",
     "std",
 ] }
-alloy-rpc-types-beacon = { version = "2.5.0", git = "https://github.com/SatoshiAndKin/alloy", rev = "135f7488e3492ab68d9335816d021329db148f4b", features = ["ssz"] }
-alloy-rpc-types-engine = { version = "2.5.0", git = "https://github.com/SatoshiAndKin/alloy", rev = "135f7488e3492ab68d9335816d021329db148f4b", features = ["jwt-aws-lc-rs"] }
+alloy-rpc-types-beacon = { version = "2.9.1", git = "https://github.com/SatoshiAndKin/alloy", rev = "1f0fa5c98ffdc32cf9f684cfcbfbe4a5e42dd52a", features = ["ssz"] }
+alloy-rpc-types-engine = { version = "2.9.1", git = "https://github.com/SatoshiAndKin/alloy", rev = "1f0fa5c98ffdc32cf9f684cfcbfbe4a5e42dd52a", features = ["jwt-aws-lc-rs"] }
 eventsource-stream = "0.2.3"
 arc-swap = { version = "1.9.5" }
 argh = { version = "0.1.19", default-features = false, features = ["help"] }
@@ -60,12 +60,11 @@ moka = { version = "0.12.16", default-features = false, features = ["atomic64", 
 nanorand = { version = "0.8.0", default-features = false, features = ["tls"] }
 once_cell = { version = "1.21.4" }
 ordered-float = {version = "5.5.1" }
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "json"] }
 sentry = { version = "0.49.5", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls", "tracing"] }
 sentry-tracing = "0.49.5"
 serde = { version = "1.0.230", features = ["rc"] }
 serde-inline-default = "1.0.3"
-# Alloy exposes serde_json raw values at its WebSocket API boundary.
 # Application-owned JSON codecs use sonic-rs.
 serde_json = { version = "1.0.157", default-features = false, features = ["raw_value"] }
 shellexpand = { version = "3.1.2", default-features = false, features = ["base-0"] }

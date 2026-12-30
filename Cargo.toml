@@ -18,3 +18,6 @@ inherits = "release"
 codegen-units = 1
 # `link time optimization = true = fat`
 lto = true
+
+[patch.crates-io]
+reqwest = { git = "https://github.com/SatoshiAndKin/reqwest.git", rev = "b5628aab0d0a7138dda27813edca292837df748c" }
