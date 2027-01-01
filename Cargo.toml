@@ -20,4 +20,4 @@ codegen-units = 1
 lto = true
 
 [patch.crates-io]
-reqwest = { git = "https://github.com/SatoshiAndKin/reqwest.git", rev = "b5628aab0d0a7138dda27813edca292837df748c" }
+reqwest = { git = "https://github.com/SatoshiAndKin/reqwest.git", rev = "eb95d20c7008897ee91f705b76f5700b2a34fd2a" }
